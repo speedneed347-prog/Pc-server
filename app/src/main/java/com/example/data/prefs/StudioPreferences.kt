@@ -43,7 +43,9 @@ data class StudioSettings(
     val concurrentDownloads: Int = 2,
     val downloadLocationLabel: String = "LoopCast Downloads",
     val activePcId: String = "",
-    val recoveryPolicy: RecoveryPolicy = RecoveryPolicy()
+    val recoveryPolicy: RecoveryPolicy = RecoveryPolicy(),
+    val termuxExternalExecutionConsent: Boolean = false,
+    val termuxPermissionRequestedOnce: Boolean = false
 )
 
 class StudioPreferences(private val context: Context) {
@@ -74,6 +76,8 @@ class StudioPreferences(private val context: Context) {
         val RECOVERY_ENABLED = booleanPreferencesKey("recovery_enabled")
         val RECOVERY_MAX_RETRIES = intPreferencesKey("recovery_max_retries")
         val RECOVERY_BACKOFF = intPreferencesKey("recovery_backoff")
+        val TERMUX_EXTERNAL_CONSENT = booleanPreferencesKey("termux_external_consent")
+        val TERMUX_PERM_REQUESTED_ONCE = booleanPreferencesKey("termux_perm_requested_once")
     }
 
     val settingsFlow: Flow<StudioSettings> = context.studioDataStore.data.map { prefs ->
@@ -114,7 +118,9 @@ class StudioPreferences(private val context: Context) {
                 enabled = prefs[Keys.RECOVERY_ENABLED] ?: true,
                 maxRetries = prefs[Keys.RECOVERY_MAX_RETRIES] ?: 3,
                 initialBackoffSec = prefs[Keys.RECOVERY_BACKOFF] ?: 5
-            )
+            ),
+            termuxExternalExecutionConsent = prefs[Keys.TERMUX_EXTERNAL_CONSENT] ?: false,
+            termuxPermissionRequestedOnce = prefs[Keys.TERMUX_PERM_REQUESTED_ONCE] ?: false
         )
     }
 
@@ -147,7 +153,9 @@ class StudioPreferences(private val context: Context) {
                     enabled = prefs[Keys.RECOVERY_ENABLED] ?: true,
                     maxRetries = prefs[Keys.RECOVERY_MAX_RETRIES] ?: 3,
                     initialBackoffSec = prefs[Keys.RECOVERY_BACKOFF] ?: 5
-                )
+                ),
+                termuxExternalExecutionConsent = prefs[Keys.TERMUX_EXTERNAL_CONSENT] ?: false,
+                termuxPermissionRequestedOnce = prefs[Keys.TERMUX_PERM_REQUESTED_ONCE] ?: false
             )
             val next = transform(current)
             prefs[Keys.SETUP_COMPLETED] = next.setupCompleted
@@ -175,6 +183,8 @@ class StudioPreferences(private val context: Context) {
             prefs[Keys.RECOVERY_ENABLED] = next.recoveryPolicy.enabled
             prefs[Keys.RECOVERY_MAX_RETRIES] = next.recoveryPolicy.maxRetries
             prefs[Keys.RECOVERY_BACKOFF] = next.recoveryPolicy.initialBackoffSec
+            prefs[Keys.TERMUX_EXTERNAL_CONSENT] = next.termuxExternalExecutionConsent
+            prefs[Keys.TERMUX_PERM_REQUESTED_ONCE] = next.termuxPermissionRequestedOnce
         }
     }
 }

@@ -185,25 +185,92 @@ data class SystemHealthMetrics(
     val updatedAtEpochMs: Long = System.currentTimeMillis()
 )
 
+enum class DiagnosticCheckState(val label: String) {
+    VERIFIED("Verified"),
+    FAILED("Failed"),
+    ACTION_REQUIRED("Action Required"),
+    IN_PROGRESS("Verifying")
+}
+
+enum class TermuxErrorCode(val title: String) {
+    NONE("Verified"),
+    TERMUX_NOT_INSTALLED("Termux Not Installed"),
+    TERMUX_INCOMPATIBLE("Unsupported Termux Version"),
+    PERMISSION_NOT_DECLARED_IN_APK("Developer Configuration Error"),
+    RUN_COMMAND_PERMISSION_MISSING("RUN_COMMAND Permission Missing"),
+    USER_CONSENT_REQUIRED("External Execution Consent Required"),
+    EXTERNAL_APPS_DISABLED("External Apps Disabled in Termux"),
+    TERMUX_SERVICE_UNAVAILABLE("Termux Service Unavailable"),
+    COMMAND_TIMEOUT("Termux Command Timeout"),
+    FFMPEG_MISSING("FFmpeg Missing"),
+    PYTHON_MISSING("Python Missing"),
+    YT_DLP_MISSING("yt-dlp Missing"),
+    STORAGE_PROBLEM("LoopCast Storage / Directory Error"),
+    COMMAND_EXECUTION_FAILED("Command Execution Failure")
+}
+
+data class TermuxDiagnosticItem(
+    val id: String,
+    val title: String,
+    val state: DiagnosticCheckState,
+    val detail: String,
+    val recoveryAction: String? = null,
+    val errorCode: TermuxErrorCode = TermuxErrorCode.NONE
+)
+
 data class TermuxEnvironmentStatus(
     val termuxInstalled: Boolean = false,
+    val termuxVersionName: String? = null,
+    val termuxCompatible: Boolean = false,
+    val permissionDeclaredInApk: Boolean = true,
+    val permissionDefinedByTermux: Boolean = false,
     val runCommandPermissionGranted: Boolean = false,
+    val permissionState: com.example.engine.TermuxPermissionState =
+        com.example.engine.TermuxPermissionState.TERMUX_NOT_INSTALLED,
+    val userConsentGranted: Boolean = false,
+    val externalAppsEnabled: Boolean = false,
+    val externalAppsDetail: String = "Not verified yet",
     val ffmpegAvailable: Boolean = false,
     val ffmpegVersion: String? = null,
     val ytdlpAvailable: Boolean = false,
     val ytdlpVersion: String? = null,
     val pythonAvailable: Boolean = false,
     val pythonVersion: String? = null,
+    val directoriesVerified: Boolean = false,
+    val verifiedDirectories: Map<String, Boolean> = emptyMap(),
+    val storageReadWriteVerified: Boolean = false,
+    val sharedStorageLinked: Boolean = false,
     val communicationVerified: Boolean = false,
+    val commandExecutionVerified: Boolean = false,
+    val lastExecutionSummary: String = "No command executed yet",
     val detectedEncoders: List<String> = emptyList(),
+    val checks: List<TermuxDiagnosticItem> = emptyList(),
+    val primaryErrorCode: TermuxErrorCode? = null,
+    val primaryRecoveryInstruction: String? = null,
+    val isVerifying: Boolean = false,
     val lastCheckedAt: Long = 0L,
-    val diagnosticMessage: String = "Not yet verified. Run diagnostics to inspect Termux."
+    val diagnosticMessage: String = "Not yet verified. Tap Verify Now to run real Termux checks."
 ) {
+    val passedCheckCount: Int
+        get() = checks.count { it.state == DiagnosticCheckState.VERIFIED }
+
+    val totalCheckCount: Int
+        get() = if (checks.isNotEmpty()) checks.size else 10
+
     val isReadyForStreaming: Boolean
-        get() = termuxInstalled && runCommandPermissionGranted && ffmpegAvailable && communicationVerified
+        get() = termuxInstalled &&
+            termuxCompatible &&
+            permissionDeclaredInApk &&
+            runCommandPermissionGranted &&
+            userConsentGranted &&
+            externalAppsEnabled &&
+            communicationVerified &&
+            ffmpegAvailable &&
+            directoriesVerified &&
+            storageReadWriteVerified
 
     val isFullyReady: Boolean
-        get() = isReadyForStreaming && ytdlpAvailable && pythonAvailable
+        get() = isReadyForStreaming && pythonAvailable && ytdlpAvailable && commandExecutionVerified
 }
 
 data class DiscoveredPcServer(

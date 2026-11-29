@@ -18,6 +18,7 @@ import com.example.model.StudioEngineLog
 import com.example.model.SystemHealthMetrics
 import com.example.model.TermuxEnvironmentStatus
 import com.example.security.InputValidator
+import com.example.security.TermuxSecurityPolicy
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -54,10 +55,38 @@ class MobileTermuxEngine(
 
     private var activeStreamPidHint: String? = null
 
-    suspend fun runDiagnostics(): TermuxEnvironmentStatus {
-        val status = termuxBridge.inspectEnvironment()
+    fun refreshPermissionSnapshot(
+        userConsentGranted: Boolean,
+        hasRequestedOnce: Boolean,
+        shouldShowRationale: Boolean
+    ): TermuxEnvironmentStatus {
+        val updated = termuxBridge.buildQuickPermissionRefreshStatus(
+            previous = _termuxStatus.value,
+            userConsentGranted = userConsentGranted,
+            hasRequestedOnce = hasRequestedOnce,
+            shouldShowRationale = shouldShowRationale
+        )
+        _termuxStatus.value = updated
+        return updated
+    }
+
+    suspend fun runDiagnostics(
+        userConsentGranted: Boolean = false,
+        hasRequestedOnce: Boolean = false,
+        shouldShowRationale: Boolean = false
+    ): TermuxEnvironmentStatus {
+        _termuxStatus.value = termuxBridge.buildInProgressStatus(
+            userConsentGranted = userConsentGranted,
+            hasRequestedOnce = hasRequestedOnce,
+            shouldShowRationale = shouldShowRationale
+        )
+        val status = termuxBridge.inspectEnvironment(
+            userConsentGranted = userConsentGranted,
+            hasRequestedOnce = hasRequestedOnce,
+            shouldShowRationale = shouldShowRationale
+        )
         _termuxStatus.value = status
-        emitLog("TermuxEngine", if (status.isReadyForStreaming) "INFO" else "WARN", status.diagnosticMessage)
+        emitLog("TermuxEngine", if (status.isFullyReady) "INFO" else "WARN", status.diagnosticMessage)
         refreshHealth()
         return status
     }
@@ -108,7 +137,21 @@ class MobileTermuxEngine(
             emitLog("MobileStream", "ERROR", err)
             return EngineResult.Failure(
                 reason = err,
-                troubleshooting = "Open Engine Manager -> Install Termux (F-Droid) -> Run bootstrap script -> Grant RUN_COMMAND permission."
+                troubleshooting = status.primaryRecoveryInstruction
+                    ?: "Open Engine Manager -> Authorize Termux Execution -> Grant RUN_COMMAND permission -> Tap Verify Now."
+            )
+        }
+
+        if (request.mediaPaths.any { !TermuxSecurityPolicy.isSafeLoopCastFilePath(it) }) {
+            return EngineResult.Failure(
+                reason = "Blocked unsafe media file path.",
+                troubleshooting = "Re-select media files from the Playlists & Media Library."
+            )
+        }
+        if (request.recordingOutputPath != null && !TermuxSecurityPolicy.isSafeLoopCastFilePath(request.recordingOutputPath)) {
+            return EngineResult.Failure(
+                reason = "Blocked unsafe recording output path.",
+                troubleshooting = "Check Termux Workspace Path in Settings."
             )
         }
 
@@ -145,10 +188,13 @@ class MobileTermuxEngine(
         )
 
         val output = termuxBridge.runExecutable(
-            executablePath = "${TermuxBridge.TERMUX_BIN}/ffmpeg",
+            executablePath = TermuxConstants.FFMPEG_PATH,
             arguments = args.drop(1), // drop binary name
+            workDir = TermuxConstants.LOOPCAST_ROOT_DIR,
             background = true,
-            timeoutMs = 12_000L
+            timeoutMs = 12_000L,
+            label = "LoopCast Live Stream",
+            description = "FFmpeg RTMP/RTMPS broadcast pipeline"
         )
 
         return if (output.executed && output.exitCode == 0) {
@@ -174,16 +220,20 @@ class MobileTermuxEngine(
             emitLog("MobileStream", "ERROR", err)
             EngineResult.Failure(
                 reason = err,
-                troubleshooting = "Verify stream URL/key, media file access in Termux (termux-setup-storage), and network connectivity."
+                troubleshooting = output.recoveryAction
+                    ?: "Verify stream URL/key, media file access in Termux (termux-setup-storage), and network connectivity."
             )
         }
     }
 
     override suspend fun stopStream(): EngineResult<Unit> {
         val output = termuxBridge.runExecutable(
-            executablePath = "${TermuxBridge.TERMUX_BIN}/pkill",
+            executablePath = TermuxConstants.PKILL_PATH,
             arguments = listOf("-INT", "ffmpeg"),
-            timeoutMs = 6000L
+            timeoutMs = 6000L,
+            label = "Stop Stream",
+            description = "Gracefully stop LoopCast FFmpeg process",
+            verifyBinaryExistsFirst = false
         )
         activeStreamPidHint = null
         _telemetry.value = _telemetry.value.copy(
@@ -196,7 +246,7 @@ class MobileTermuxEngine(
         return if (output.executed) {
             EngineResult.Success(Unit, "Mobile FFmpeg stream stopped.")
         } else {
-            EngineResult.Failure(output.errorMessage ?: "Could not signal Termux FFmpeg.")
+            EngineResult.Failure(output.errorMessage ?: "Could not signal Termux FFmpeg.", output.recoveryAction.orEmpty())
         }
     }
 
@@ -212,7 +262,15 @@ class MobileTermuxEngine(
         format: String
     ): EngineResult<String> {
         if (!_termuxStatus.value.isReadyForStreaming) {
-            return EngineResult.Failure("Termux FFmpeg is not ready for local recording.")
+            return EngineResult.Failure(
+                "Termux FFmpeg is not ready for local recording.",
+                _termuxStatus.value.primaryRecoveryInstruction.orEmpty()
+            )
+        }
+        if (!TermuxSecurityPolicy.isSafeLoopCastFilePath(inputMediaPath) ||
+            !TermuxSecurityPolicy.isSafeLoopCastFilePath(outputPath)
+        ) {
+            return EngineResult.Failure("Blocked unsafe recording input or output path.")
         }
         val safeFmt = if (InputValidator.isAllowedFormat(format)) format else "mp4"
         val args = listOf(
@@ -223,9 +281,12 @@ class MobileTermuxEngine(
             outputPath
         )
         val result = termuxBridge.runExecutable(
-            executablePath = "${TermuxBridge.TERMUX_BIN}/ffmpeg",
+            executablePath = TermuxConstants.FFMPEG_PATH,
             arguments = args,
-            timeoutMs = 15_000L
+            workDir = TermuxConstants.LOOPCAST_RECORDINGS_DIR,
+            timeoutMs = 15_000L,
+            label = "LoopCast Recording",
+            description = "Record media stream via Termux FFmpeg"
         )
         return if (result.executed && result.exitCode == 0) {
             _telemetry.value = _telemetry.value.copy(isRecording = true)
@@ -234,12 +295,17 @@ class MobileTermuxEngine(
         } else {
             val err = result.errorMessage ?: result.stderr.ifBlank { "Recording failed (exit ${result.exitCode})" }
             emitLog("MobileRecord", "ERROR", err)
-            EngineResult.Failure(err)
+            EngineResult.Failure(err, result.recoveryAction.orEmpty())
         }
     }
 
     override suspend fun stopRecording(): EngineResult<Unit> {
-        termuxBridge.runExecutable("${TermuxBridge.TERMUX_BIN}/pkill", listOf("-INT", "ffmpeg"), timeoutMs = 5000L)
+        termuxBridge.runExecutable(
+            executablePath = TermuxConstants.PKILL_PATH,
+            arguments = listOf("-INT", "ffmpeg"),
+            timeoutMs = 5000L,
+            verifyBinaryExistsFirst = false
+        )
         _telemetry.value = _telemetry.value.copy(isRecording = false)
         return EngineResult.Success(Unit, "Recording stopped.")
     }
@@ -258,14 +324,20 @@ class MobileTermuxEngine(
             return EngineResult.Failure("Invalid URL. Only http:// and https:// URLs are permitted.")
         }
         val output = termuxBridge.runExecutable(
-            executablePath = "${TermuxBridge.TERMUX_BIN}/yt-dlp",
+            executablePath = TermuxConstants.YT_DLP_PATH,
             arguments = listOf("--dump-single-json", "--no-playlist", "--no-warnings", url),
-            timeoutMs = 20_000L
+            workDir = TermuxConstants.LOOPCAST_DOWNLOADS_DIR,
+            timeoutMs = 20_000L,
+            label = "Probe Media URL",
+            description = "Inspect media formats via Termux yt-dlp"
         )
         if (!output.executed || output.exitCode != 0 || output.stdout.isBlank()) {
             val err = output.errorMessage ?: output.stderr.ifBlank { "yt-dlp failed to probe URL (exit ${output.exitCode})." }
             emitLog("MobileDownloader", "ERROR", err)
-            return EngineResult.Failure(err, "Verify Termux yt-dlp installation and network access.")
+            return EngineResult.Failure(
+                err,
+                output.recoveryAction ?: "Verify Termux yt-dlp installation and network access."
+            )
         }
         return runCatching {
             val json = JSONObject(output.stdout)
@@ -317,7 +389,8 @@ class MobileTermuxEngine(
         if (!InputValidator.isValidDownloadUrl(url)) {
             return EngineResult.Failure("Invalid download URL.")
         }
-        val template = "${outputDir.trimEnd('/')}/%(title)s.%(ext)s"
+        val safeDir = TermuxSecurityPolicy.sanitizeTermuxWorkspaceDir(outputDir)
+        val template = "${safeDir.trimEnd('/')}/%(title)s.%(ext)s"
         val args = FfmpegCommandBuilder.buildYtDlpDownloadArgs(
             url = url,
             formatId = formatId,
@@ -328,9 +401,12 @@ class MobileTermuxEngine(
         )
         emitLog("MobileDownloader", "INFO", "Starting Termux yt-dlp download: $url")
         val res = termuxBridge.runExecutable(
-            executablePath = "${TermuxBridge.TERMUX_BIN}/yt-dlp",
+            executablePath = TermuxConstants.YT_DLP_PATH,
             arguments = args.drop(1),
-            timeoutMs = 120_000L
+            workDir = TermuxConstants.LOOPCAST_DOWNLOADS_DIR,
+            timeoutMs = 120_000L,
+            label = "LoopCast Download",
+            description = "Download media via Termux yt-dlp"
         )
         return if (res.executed && res.exitCode == 0) {
             emitLog("MobileDownloader", "INFO", "Download finished: $taskId")
@@ -338,21 +414,26 @@ class MobileTermuxEngine(
         } else {
             val err = res.errorMessage ?: res.stderr.ifBlank { "yt-dlp failed (exit ${res.exitCode})" }
             emitLog("MobileDownloader", "ERROR", err)
-            EngineResult.Failure(err)
+            EngineResult.Failure(err, res.recoveryAction.orEmpty())
         }
     }
 
     override suspend fun updateYtDlp(): EngineResult<String> {
         val res = termuxBridge.runExecutable(
-            executablePath = "${TermuxBridge.TERMUX_BIN}/pip",
+            executablePath = TermuxConstants.PIP_PATH,
             arguments = listOf("install", "-U", "yt-dlp"),
-            timeoutMs = 60_000L
+            timeoutMs = 60_000L,
+            label = "Update yt-dlp",
+            description = "Upgrade yt-dlp package in Termux"
         )
         return if (res.executed && res.exitCode == 0) {
-            runDiagnostics()
+            runDiagnostics(userConsentGranted = true)
             EngineResult.Success(res.stdout.takeLast(240), "yt-dlp updated in Termux.")
         } else {
-            EngineResult.Failure(res.errorMessage ?: res.stderr.ifBlank { "Failed to update yt-dlp." })
+            EngineResult.Failure(
+                res.errorMessage ?: res.stderr.ifBlank { "Failed to update yt-dlp." },
+                res.recoveryAction.orEmpty()
+            )
         }
     }
 
@@ -366,6 +447,11 @@ class MobileTermuxEngine(
         codec: String,
         extractAudioOnly: Boolean
     ): EngineResult<String> {
+        if (!TermuxSecurityPolicy.isSafeLoopCastFilePath(inputPath) ||
+            !TermuxSecurityPolicy.isSafeLoopCastFilePath(outputPath)
+        ) {
+            return EngineResult.Failure("Blocked unsafe conversion input or output path.")
+        }
         val args = FfmpegCommandBuilder.buildConversionArgs(
             inputPath = inputPath,
             outputPath = outputPath,
@@ -377,22 +463,35 @@ class MobileTermuxEngine(
         )
         emitLog("MobileConverter", "INFO", "Starting Termux conversion: $inputPath -> $outputPath")
         val res = termuxBridge.runExecutable(
-            executablePath = "${TermuxBridge.TERMUX_BIN}/ffmpeg",
+            executablePath = TermuxConstants.FFMPEG_PATH,
             arguments = args.drop(1),
-            timeoutMs = 120_000L
+            workDir = TermuxConstants.LOOPCAST_CONVERTED_DIR,
+            timeoutMs = 120_000L,
+            label = "LoopCast Convert",
+            description = "Convert media via Termux FFmpeg"
         )
         return if (res.executed && res.exitCode == 0) {
             EngineResult.Success(taskId, "Conversion finished on Mobile Termux engine.")
         } else {
             val err = res.errorMessage ?: res.stderr.ifBlank { "FFmpeg conversion failed (exit ${res.exitCode})" }
             emitLog("MobileConverter", "ERROR", err)
-            EngineResult.Failure(err)
+            EngineResult.Failure(err, res.recoveryAction.orEmpty())
         }
     }
 
     override suspend fun cancelTask(taskId: String): EngineResult<Unit> {
-        termuxBridge.runExecutable("${TermuxBridge.TERMUX_BIN}/pkill", listOf("-INT", "ffmpeg"), timeoutMs = 4000L)
-        termuxBridge.runExecutable("${TermuxBridge.TERMUX_BIN}/pkill", listOf("-INT", "yt-dlp"), timeoutMs = 4000L)
+        termuxBridge.runExecutable(
+            executablePath = TermuxConstants.PKILL_PATH,
+            arguments = listOf("-INT", "ffmpeg"),
+            timeoutMs = 4000L,
+            verifyBinaryExistsFirst = false
+        )
+        termuxBridge.runExecutable(
+            executablePath = TermuxConstants.PKILL_PATH,
+            arguments = listOf("-INT", "yt-dlp"),
+            timeoutMs = 4000L,
+            verifyBinaryExistsFirst = false
+        )
         emitLog("MobileTasks", "WARN", "Cancel requested for mobile task $taskId")
         return EngineResult.Success(Unit)
     }

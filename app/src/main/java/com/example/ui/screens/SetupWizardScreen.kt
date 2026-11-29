@@ -58,10 +58,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.engine.PcDiscoveryClient
-import com.example.engine.TermuxBridge
+import com.example.model.DiagnosticCheckState
 import com.example.model.OperatingMode
 import com.example.ui.components.StatusLedBadge
 import com.example.ui.components.StudioPanelCard
+import com.example.ui.components.TermuxVerificationPanel
 import com.example.ui.theme.BroadcastCrimson
 import com.example.ui.theme.ElectricCyan
 import com.example.ui.theme.JetBrainsMonoFamily
@@ -74,13 +75,10 @@ fun SetupWizardScreen(
     viewModel: StudioViewModel,
     modifier: Modifier = Modifier
 ) {
-    val context = LocalContext.current
-    val clipboard = LocalClipboardManager.current
     val termuxStatus by viewModel.termuxStatus.collectAsStateWithLifecycle()
     val pcStatus by viewModel.pcStatus.collectAsStateWithLifecycle()
     val discoveredPcs by viewModel.discoveredPcs.collectAsStateWithLifecycle()
     val isScanning by viewModel.isScanningPcs.collectAsStateWithLifecycle()
-    val isDiagnosing by viewModel.isRunningDiagnostics.collectAsStateWithLifecycle()
     val isBusy by viewModel.isBusy.collectAsStateWithLifecycle()
 
     var step by remember { mutableIntStateOf(0) }
@@ -91,12 +89,6 @@ fun SetupWizardScreen(
     var pairingCode by remember { mutableStateOf("") }
     var qrInput by remember { mutableStateOf("") }
     var useTls by remember { mutableStateOf(false) }
-
-    val termuxPermLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission()
-    ) {
-        viewModel.runTermuxDiagnostics()
-    }
 
     Box(
         modifier = modifier
@@ -207,7 +199,7 @@ fun SetupWizardScreen(
                             onClick = {
                                 step = 2
                                 if (selectedMode == OperatingMode.MOBILE_ONLY) {
-                                    viewModel.runTermuxDiagnostics()
+                                    viewModel.refreshTermuxStatusOnResume(autoVerifyIfNewlyGranted = false)
                                 } else {
                                     viewModel.scanForPcServers()
                                 }
@@ -221,71 +213,10 @@ fun SetupWizardScreen(
                     // Screen 3: Engine Setup (Real Checks)
                     if (selectedMode == OperatingMode.MOBILE_ONLY) {
                         Text("Mobile Processing Engine Setup", style = MaterialTheme.typography.headlineMedium)
-                        StudioPanelCard {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text("Real Termux Verification", style = MaterialTheme.typography.titleMedium)
-                                if (isDiagnosing) {
-                                    CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
-                                } else {
-                                    OutlinedButton(
-                                        onClick = { viewModel.runTermuxDiagnostics() },
-                                        modifier = Modifier.testTag("wizard_recheck_termux")
-                                    ) {
-                                        Icon(Icons.Default.Refresh, contentDescription = "Re-check Termux", modifier = Modifier.size(16.dp))
-                                        Spacer(Modifier.width(6.dp))
-                                        Text("Verify Now")
-                                    }
-                                }
-                            }
-
-                            CheckRow("Termux App Installed", termuxStatus.termuxInstalled, if (termuxStatus.termuxInstalled) "com.termux found" else "Install F-Droid Termux")
-                            CheckRow("RUN_COMMAND Permission", termuxStatus.runCommandPermissionGranted, if (termuxStatus.runCommandPermissionGranted) "Authorized" else "Grant permission")
-                            CheckRow("FFmpeg Binary", termuxStatus.ffmpegAvailable, termuxStatus.ffmpegVersion ?: "Not detected")
-                            CheckRow("yt-dlp Engine", termuxStatus.ytdlpAvailable, termuxStatus.ytdlpVersion ?: "Not detected")
-                            CheckRow("Python 3 Runtime", termuxStatus.pythonAvailable, termuxStatus.pythonVersion ?: "Not detected")
-                            CheckRow("Engine Communication", termuxStatus.communicationVerified, if (termuxStatus.communicationVerified) "Verified" else "Requires allow-external-apps=true")
-
-                            Text(
-                                text = termuxStatus.diagnosticMessage,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = if (termuxStatus.isReadyForStreaming) StudioEmerald else SignalAmber
-                            )
-
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                                OutlinedButton(
-                                    onClick = { termuxPermLauncher.launch(TermuxBridge.TERMUX_RUN_COMMAND_PERMISSION) },
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Text("Grant Permission")
-                                }
-                                OutlinedButton(
-                                    onClick = {
-                                        clipboard.setText(AnnotatedString(viewModel.termuxBridge.getBootstrapScript()))
-                                    },
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Icon(Icons.Default.Terminal, contentDescription = "Copy Termux bootstrap", modifier = Modifier.size(16.dp))
-                                    Spacer(Modifier.width(4.dp))
-                                    Text("Copy Setup Script")
-                                }
-                            }
-                            if (!termuxStatus.termuxInstalled) {
-                                OutlinedButton(
-                                    onClick = {
-                                        runCatching {
-                                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://f-droid.org/en/packages/com.termux/")))
-                                        }
-                                    },
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    Text("Open Termux on F-Droid")
-                                }
-                            }
-                        }
+                        TermuxVerificationPanel(
+                            viewModel = viewModel,
+                            showFullScriptPreview = false
+                        )
                     } else {
                         Text("PC Processing Server Setup", style = MaterialTheme.typography.headlineMedium)
                         StudioPanelCard {
@@ -419,34 +350,68 @@ fun SetupWizardScreen(
                 else -> {
                     // Screen 4: Actual Configuration Results (Never falsely claims success!)
                     val checksPassed = if (selectedMode == OperatingMode.MOBILE_ONLY) {
-                        termuxStatus.isReadyForStreaming
+                        termuxStatus.isFullyReady
                     } else {
                         pcStatus.connected && pcStatus.authenticated
+                    }
+                    val hasHardFailure = selectedMode == OperatingMode.MOBILE_ONLY &&
+                        termuxStatus.checks.any { it.state == DiagnosticCheckState.FAILED }
+                    val accentColor = when {
+                        checksPassed -> StudioEmerald
+                        hasHardFailure -> BroadcastCrimson
+                        else -> SignalAmber
                     }
 
                     Text("Configuration Summary", style = MaterialTheme.typography.headlineMedium)
                     StudioPanelCard(
-                        accentBorder = if (checksPassed) StudioEmerald else SignalAmber
+                        accentBorder = accentColor
                     ) {
                         StatusLedBadge(
-                            label = if (checksPassed) "VERIFIED READY" else "SETUP INCOMPLETE",
-                            color = if (checksPassed) StudioEmerald else SignalAmber
+                            label = when {
+                                checksPassed -> "VERIFIED READY (${termuxStatus.passedCheckCount}/${termuxStatus.totalCheckCount})"
+                                selectedMode == OperatingMode.MOBILE_ONLY && termuxStatus.isReadyForStreaming ->
+                                    "PARTIAL SETUP (${termuxStatus.passedCheckCount}/${termuxStatus.totalCheckCount})"
+                                hasHardFailure -> "VERIFICATION FAILED (${termuxStatus.passedCheckCount}/${termuxStatus.totalCheckCount})"
+                                else -> "SETUP INCOMPLETE"
+                            },
+                            color = accentColor
                         )
                         Text(
                             text = if (checksPassed) {
-                                "${selectedMode.label} verified and ready for live streaming and media processing."
+                                "${selectedMode.label} passed all real verification checks and is ready for live streaming and media processing."
+                            } else if (selectedMode == OperatingMode.MOBILE_ONLY) {
+                                "Mobile Processing Engine verification has NOT completed all 10 required checks (${termuxStatus.passedCheckCount}/${termuxStatus.totalCheckCount} verified). Resolve the issues below before running Termux processing tasks."
                             } else {
-                                "Required engine checks have not all passed yet. You can enter LoopCast Studio now to configure profiles/playlists and complete engine setup inside Engine Manager or Remote PC."
+                                "Required PC Server checks have not all passed yet. You can enter LoopCast Studio now and pair your computer inside Remote PC."
                             },
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurface
                         )
                         if (selectedMode == OperatingMode.MOBILE_ONLY) {
-                            Text(
-                                text = "Termux: ${if (termuxStatus.termuxInstalled) "Installed" else "Missing"} • FFmpeg: ${if (termuxStatus.ffmpegAvailable) "Ready" else "Missing"} • yt-dlp: ${if (termuxStatus.ytdlpAvailable) "Ready" else "Missing"}",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                            val unresolved = termuxStatus.checks.filter { it.state != DiagnosticCheckState.VERIFIED }
+                            if (unresolved.isEmpty() && termuxStatus.isFullyReady) {
+                                Text(
+                                    text = "Termux ${termuxStatus.termuxVersionName ?: ""} • FFmpeg: ${termuxStatus.ffmpegVersion ?: "OK"} • Python: ${termuxStatus.pythonVersion ?: "OK"} • yt-dlp: ${termuxStatus.ytdlpVersion ?: "OK"}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = StudioEmerald
+                                )
+                            } else if (unresolved.isNotEmpty()) {
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    unresolved.forEach { issue ->
+                                        Text(
+                                            text = "• ${issue.title}: ${issue.detail}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (issue.state == DiagnosticCheckState.FAILED) BroadcastCrimson else SignalAmber
+                                        )
+                                    }
+                                }
+                            } else {
+                                Text(
+                                    text = "No verification run has been completed yet. Tap Re-Check and press Verify Now.",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = SignalAmber
+                                )
+                            }
                         } else {
                             Text(
                                 text = "PC Server: ${if (pcStatus.connected) "${pcStatus.hostname} (${pcStatus.ipAddress}:${pcStatus.port})" else "Not Connected"} • GPU: ${pcStatus.gpuInfo}",
@@ -466,7 +431,7 @@ fun SetupWizardScreen(
                                 ),
                                 modifier = Modifier.weight(1.2f).height(48.dp).testTag("wizard_finish_button")
                             ) {
-                                Text(if (checksPassed) "Launch Studio" else "Enter Studio Anyway")
+                                Text(if (checksPassed) "Launch Studio" else "Enter Studio (Incomplete)")
                             }
                         }
                     }

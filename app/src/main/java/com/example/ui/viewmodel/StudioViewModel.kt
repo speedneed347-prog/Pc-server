@@ -84,17 +84,20 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     private val preferences = StudioPreferences(appContext)
     val repository = StudioRepository(appContext, database, preferences)
 
-    val termuxBridge = TermuxBridge(appContext)
+    // Reactive persistent state from Room & DataStore
+    val settings: StateFlow<StudioSettings> = repository.settings
+        .stateIn(viewModelScope, SharingStarted.Eagerly, StudioSettings())
+
+    val termuxBridge = TermuxBridge(
+        context = appContext,
+        consentProvider = { settings.value.termuxExternalExecutionConsent }
+    )
     val mobileEngine = MobileTermuxEngine(appContext, termuxBridge)
     val pcDiscoveryClient = PcDiscoveryClient(appContext)
     val pcApiClient = PcApiClient(appContext)
     val remotePcEngine = RemotePcEngine(pcApiClient)
     val lanMediaServer = LanMediaServer(appContext)
     val micAudioStreamer = MicAudioStreamer(appContext, pcApiClient)
-
-    // Reactive persistent state from Room & DataStore
-    val settings: StateFlow<StudioSettings> = repository.settings
-        .stateIn(viewModelScope, SharingStarted.Eagerly, StudioSettings())
 
     val streamProfiles: StateFlow<List<StreamProfileEntity>> = repository.streamProfiles
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -177,6 +180,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             repository.ensureDefaultConversionPresets()
             mobileEngine.refreshHealth()
+            val persisted = repository.settings.first()
+            mobileEngine.refreshPermissionSnapshot(
+                userConsentGranted = persisted.termuxExternalExecutionConsent,
+                hasRequestedOnce = persisted.termuxPermissionRequestedOnce,
+                shouldShowRationale = false
+            )
             _audioMixer.update {
                 it.copy(micPermissionGranted = micAudioStreamer.hasRecordAudioPermission())
             }
@@ -232,14 +241,87 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun runTermuxDiagnostics() {
+    fun setTermuxExternalExecutionConsent(granted: Boolean, shouldShowRationale: Boolean = false) {
         viewModelScope.launch {
+            repository.updateSettings { it.copy(termuxExternalExecutionConsent = granted) }
+            repository.log(
+                "TermuxSecurity",
+                "INFO",
+                if (granted) "User authorized LoopCast Termux RUN_COMMAND execution." else "User revoked LoopCast Termux RUN_COMMAND execution consent."
+            )
+            mobileEngine.refreshPermissionSnapshot(
+                userConsentGranted = granted,
+                hasRequestedOnce = settings.value.termuxPermissionRequestedOnce,
+                shouldShowRationale = shouldShowRationale
+            )
+            if (granted && termuxBridge.hasRunCommandPermission()) {
+                runTermuxDiagnostics(shouldShowRationale = shouldShowRationale, explicitConsentOverride = true)
+            }
+        }
+    }
+
+    fun onTermuxPermissionRequestResult(granted: Boolean, shouldShowRationale: Boolean) {
+        viewModelScope.launch {
+            repository.updateSettings { it.copy(termuxPermissionRequestedOnce = true) }
+            val consent = settings.value.termuxExternalExecutionConsent
+            val updated = mobileEngine.refreshPermissionSnapshot(
+                userConsentGranted = consent,
+                hasRequestedOnce = true,
+                shouldShowRationale = shouldShowRationale
+            )
+            if (granted) {
+                repository.log("TermuxPerm", "INFO", "RUN_COMMAND permission granted by user.")
+                if (consent) {
+                    runTermuxDiagnostics(shouldShowRationale = shouldShowRationale)
+                } else {
+                    showBanner("RUN_COMMAND permission granted. Enable external execution consent and tap Verify Now.")
+                }
+            } else {
+                repository.log("TermuxPerm", "WARN", "RUN_COMMAND permission denied by user.")
+                showBanner(
+                    text = updated.diagnosticMessage,
+                    isError = true,
+                    troubleshooting = updated.primaryRecoveryInstruction
+                )
+            }
+        }
+    }
+
+    fun refreshTermuxStatusOnResume(shouldShowRationale: Boolean = false, autoVerifyIfNewlyGranted: Boolean = true) {
+        viewModelScope.launch {
+            val prev = termuxStatus.value
+            val currentSettings = repository.settings.first()
+            val updated = mobileEngine.refreshPermissionSnapshot(
+                userConsentGranted = currentSettings.termuxExternalExecutionConsent,
+                hasRequestedOnce = currentSettings.termuxPermissionRequestedOnce,
+                shouldShowRationale = shouldShowRationale
+            )
+            val newlyGranted = !prev.runCommandPermissionGranted && updated.runCommandPermissionGranted
+            if (autoVerifyIfNewlyGranted && newlyGranted && currentSettings.termuxExternalExecutionConsent) {
+                runTermuxDiagnostics(shouldShowRationale = shouldShowRationale)
+            }
+        }
+    }
+
+    fun runTermuxDiagnostics(
+        shouldShowRationale: Boolean = false,
+        explicitConsentOverride: Boolean? = null
+    ) {
+        viewModelScope.launch {
+            if (_isRunningDiagnostics.value) return@launch
             _isRunningDiagnostics.value = true
-            val status = mobileEngine.runDiagnostics()
+            val currentSettings = repository.settings.first()
+            val consent = explicitConsentOverride ?: currentSettings.termuxExternalExecutionConsent
+            val status = mobileEngine.runDiagnostics(
+                userConsentGranted = consent,
+                hasRequestedOnce = currentSettings.termuxPermissionRequestedOnce,
+                shouldShowRationale = shouldShowRationale
+            )
             _isRunningDiagnostics.value = false
             showBanner(
                 text = status.diagnosticMessage,
-                isError = !status.isReadyForStreaming
+                isError = !status.isFullyReady,
+                troubleshooting = status.primaryRecoveryInstruction
             )
         }
     }

@@ -65,10 +65,10 @@ import com.example.ui.components.ModeSwitcherBar
 import com.example.ui.components.StatusLedBadge
 import com.example.ui.components.StudioPanelCard
 import com.example.ui.components.StudioSectionHeader
+import com.example.ui.components.TermuxVerificationPanel
 import com.example.ui.components.formatTimestamp
 import com.example.ui.theme.BroadcastCrimson
 import com.example.ui.theme.ElectricCyan
-import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.SignalAmber
 import com.example.ui.theme.StudioEmerald
 import com.example.ui.viewmodel.StudioViewModel
@@ -76,14 +76,7 @@ import com.example.ui.viewmodel.StudioViewModel
 @Composable
 fun EngineManagerScreen(viewModel: StudioViewModel) {
     val context = LocalContext.current
-    val clipboard = LocalClipboardManager.current
-    val termuxStatus by viewModel.termuxStatus.collectAsStateWithLifecycle()
     val pcStatus by viewModel.pcStatus.collectAsStateWithLifecycle()
-    val isDiagnosing by viewModel.isRunningDiagnostics.collectAsStateWithLifecycle()
-
-    val permLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission()
-    ) { viewModel.runTermuxDiagnostics() }
 
     Column(
         modifier = Modifier
@@ -92,100 +85,25 @@ fun EngineManagerScreen(viewModel: StudioViewModel) {
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        StudioPanelCard(accentBorder = if (termuxStatus.isFullyReady) StudioEmerald else SignalAmber) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column {
-                    Text("Mobile Termux Engine", style = MaterialTheme.typography.titleLarge)
-                    Text("Local FFmpeg + yt-dlp + Python runtime", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-                if (isDiagnosing) {
-                    CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp)
-                } else {
-                    Button(
-                        onClick = { viewModel.runTermuxDiagnostics() },
-                        modifier = Modifier.testTag("engine_run_diagnostics")
-                    ) {
-                        Icon(Icons.Default.Refresh, contentDescription = "Verify Termux", modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("Verify")
-                    }
-                }
-            }
+        TermuxVerificationPanel(
+            viewModel = viewModel,
+            showFullScriptPreview = true
+        )
 
-            EngineCheckItem("Termux Installed (com.termux)", termuxStatus.termuxInstalled, if (termuxStatus.termuxInstalled) "Detected" else "Not installed")
-            EngineCheckItem("RUN_COMMAND Permission", termuxStatus.runCommandPermissionGranted, if (termuxStatus.runCommandPermissionGranted) "Granted" else "Not granted")
-            EngineCheckItem("FFmpeg Processing Engine", termuxStatus.ffmpegAvailable, termuxStatus.ffmpegVersion ?: "Unavailable")
-            EngineCheckItem("yt-dlp Download Engine", termuxStatus.ytdlpAvailable, termuxStatus.ytdlpVersion ?: "Unavailable")
-            EngineCheckItem("Python 3 Environment", termuxStatus.pythonAvailable, termuxStatus.pythonVersion ?: "Unavailable")
-            EngineCheckItem("RUN_COMMAND Communication", termuxStatus.communicationVerified, if (termuxStatus.communicationVerified) "Verified" else "Needs allow-external-apps=true")
-
-            Text(
-                text = termuxStatus.diagnosticMessage,
-                style = MaterialTheme.typography.bodySmall,
-                color = if (termuxStatus.isReadyForStreaming) StudioEmerald else SignalAmber
-            )
-
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                OutlinedButton(
-                    onClick = { permLauncher.launch(TermuxBridge.TERMUX_RUN_COMMAND_PERMISSION) },
-                    modifier = Modifier.weight(1f).height(48.dp)
-                ) { Text("Grant Permission") }
-                OutlinedButton(
-                    onClick = {
-                        clipboard.setText(AnnotatedString(viewModel.termuxBridge.getBootstrapScript()))
-                    },
-                    modifier = Modifier.weight(1f).height(48.dp)
-                ) {
-                    Icon(Icons.Default.ContentCopy, contentDescription = "Copy Script", modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("Copy Bootstrap")
+        OutlinedButton(
+            onClick = {
+                runCatching {
+                    context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
                 }
-            }
-
-            Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = MaterialTheme.colorScheme.surfaceVariant,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text(
-                    text = viewModel.termuxBridge.getBootstrapScript(),
-                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
-                    modifier = Modifier.padding(10.dp)
-                )
-            }
-
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                OutlinedButton(
-                    onClick = {
-                        runCatching {
-                            val launch = context.packageManager.getLaunchIntentForPackage(TermuxBridge.TERMUX_PACKAGE)
-                                ?: Intent(Intent.ACTION_VIEW, Uri.parse("https://f-droid.org/en/packages/com.termux/"))
-                            context.startActivity(launch)
-                        }
-                    },
-                    modifier = Modifier.weight(1f).height(48.dp)
-                ) {
-                    Icon(Icons.Default.Terminal, contentDescription = "Open Termux", modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text(if (termuxStatus.termuxInstalled) "Open Termux" else "Install Termux")
-                }
-                OutlinedButton(
-                    onClick = {
-                        runCatching {
-                            context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
-                        }
-                    },
-                    modifier = Modifier.weight(1f).height(48.dp)
-                ) {
-                    Icon(Icons.Default.BatteryChargingFull, contentDescription = "Battery Optimization", modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("Battery Settings")
-                }
-            }
+            },
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp)
+                .testTag("engine_battery_optimization_button")
+        ) {
+            Icon(Icons.Default.BatteryChargingFull, contentDescription = "Battery Optimization", modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(6.dp))
+            Text("Battery Optimization Settings (Recommended for Termux)")
         }
 
         StudioPanelCard(accentBorder = ElectricCyan.copy(alpha = 0.5f)) {
@@ -204,26 +122,6 @@ fun EngineManagerScreen(viewModel: StudioViewModel) {
             )
         }
         Spacer(Modifier.height(12.dp))
-    }
-}
-
-@Composable
-private fun EngineCheckItem(label: String, ok: Boolean, detail: String) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Icon(
-                if (ok) Icons.Default.CheckCircle else Icons.Default.ErrorOutline,
-                contentDescription = null,
-                tint = if (ok) StudioEmerald else BroadcastCrimson,
-                modifier = Modifier.size(18.dp)
-            )
-            Text(label, style = MaterialTheme.typography.bodyMedium)
-        }
-        Text(detail.take(28), style = MaterialTheme.typography.labelSmall, color = if (ok) StudioEmerald else MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 

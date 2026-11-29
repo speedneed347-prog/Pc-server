@@ -1,249 +1,186 @@
 package com.example.engine
 
+import android.app.Activity
 import android.app.PendingIntent
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.os.Build
-import androidx.core.content.ContextCompat
+import com.example.model.DiagnosticCheckState
+import com.example.model.TermuxDiagnosticItem
 import com.example.model.TermuxEnvironmentStatus
+import com.example.model.TermuxErrorCode
+import com.example.security.TermuxSecurityPolicy
 import com.example.service.TermuxResultReceiver
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
 data class TermuxCommandOutput(
     val executed: Boolean,
     val exitCode: Int,
     val stdout: String,
     val stderr: String,
-    val errorMessage: String? = null
+    val errorCode: TermuxErrorCode = TermuxErrorCode.NONE,
+    val errorMessage: String? = null,
+    val recoveryAction: String? = null,
+    val durationMs: Long = 0L
 )
 
 /**
- * Official Termux RUN_COMMAND integration bridge.
- * Verifies real Termux installation, RUN_COMMAND permission, FFmpeg, yt-dlp, and Python
- * without assuming silent shell access.
+ * Transport interface for dispatching official Termux RUN_COMMAND intents and receiving real callbacks.
+ * Production builds use AndroidTermuxCommandTransport; tests can inject deterministic transports.
  */
-class TermuxBridge(private val context: Context) {
-
-    fun isTermuxInstalled(): Boolean {
-        return runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                context.packageManager.getPackageInfo(
-                    TERMUX_PACKAGE,
-                    PackageManager.PackageInfoFlags.of(0)
-                )
-            } else {
-                @Suppress("DEPRECATION")
-                context.packageManager.getPackageInfo(TERMUX_PACKAGE, 0)
-            }
-            true
-        }.getOrDefault(false)
-    }
-
-    fun hasRunCommandPermission(): Boolean {
-        return ContextCompat.checkSelfPermission(
-            context,
-            TERMUX_RUN_COMMAND_PERMISSION
-        ) == PackageManager.PERMISSION_GRANTED
-    }
-
-    suspend fun runExecutable(
+interface TermuxCommandTransport {
+    suspend fun execute(
         executablePath: String,
         arguments: List<String>,
-        workDir: String = TERMUX_HOME,
-        background: Boolean = true,
-        timeoutMs: Long = 15_000L
-    ): TermuxCommandOutput {
-        if (!isTermuxInstalled()) {
-            return TermuxCommandOutput(
-                executed = false,
-                exitCode = -1,
-                stdout = "",
-                stderr = "",
-                errorMessage = "Termux ($TERMUX_PACKAGE) is not installed on this device."
-            )
-        }
-        if (!hasRunCommandPermission()) {
-            return TermuxCommandOutput(
-                executed = false,
-                exitCode = -1,
-                stdout = "",
-                stderr = "",
-                errorMessage = "Permission $TERMUX_RUN_COMMAND_PERMISSION has not been granted."
-            )
-        }
+        workDir: String,
+        background: Boolean,
+        label: String,
+        description: String,
+        timeoutMs: Long
+    ): TermuxCommandOutput
+}
 
+class AndroidTermuxCommandTransport(private val context: Context) : TermuxCommandTransport {
+
+    override suspend fun execute(
+        executablePath: String,
+        arguments: List<String>,
+        workDir: String,
+        background: Boolean,
+        label: String,
+        description: String,
+        timeoutMs: Long
+    ): TermuxCommandOutput {
+        val startMs = System.currentTimeMillis()
         val requestId = UUID.randomUUID().toString()
+        val requestCode = requestCounter.incrementAndGet()
         val deferred = CompletableDeferred<TermuxCommandOutput>()
         pendingRequests[requestId] = deferred
 
+        // Explicit BroadcastReceiver intent ensures Android 12–16 FLAG_MUTABLE security compliance
+        // while allowing Termux RunCommandService to attach the official "result" Bundle.
         val resultIntent = Intent(context, TermuxResultReceiver::class.java).apply {
-            putExtra(EXTRA_REQUEST_ID, requestId)
+            putExtra(TermuxConstants.EXTRA_REQUEST_ID, requestId)
         }
-        val flags = PendingIntent.FLAG_ONE_SHOT or PendingIntent.FLAG_UPDATE_CURRENT or
+        val pendingFlags = PendingIntent.FLAG_ONE_SHOT or
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
         val pendingIntent = PendingIntent.getBroadcast(
             context,
-            requestId.hashCode(),
+            requestCode,
             resultIntent,
-            flags
+            pendingFlags
         )
 
-        val runIntent = Intent(ACTION_RUN_COMMAND).apply {
-            setClassName(TERMUX_PACKAGE, TERMUX_RUN_COMMAND_SERVICE)
-            putExtra(EXTRA_COMMAND_PATH, executablePath)
-            putExtra(EXTRA_ARGUMENTS, arguments.toTypedArray())
-            putExtra(EXTRA_WORKDIR, workDir)
-            putExtra(EXTRA_BACKGROUND, background)
-            putExtra(EXTRA_PENDING_INTENT, pendingIntent)
+        val runIntent = Intent(TermuxConstants.ACTION_RUN_COMMAND).apply {
+            setClassName(TermuxConstants.TERMUX_PACKAGE_NAME, TermuxConstants.RUN_COMMAND_SERVICE_NAME)
+            putExtra(TermuxConstants.EXTRA_COMMAND_PATH, executablePath)
+            putExtra(TermuxConstants.EXTRA_ARGUMENTS, arguments.toTypedArray())
+            putExtra(TermuxConstants.EXTRA_WORKDIR, workDir)
+            putExtra(TermuxConstants.EXTRA_BACKGROUND, background)
+            putExtra(TermuxConstants.EXTRA_SESSION_ACTION, "0")
+            putExtra(TermuxConstants.EXTRA_COMMAND_LABEL, label)
+            putExtra(TermuxConstants.EXTRA_COMMAND_DESCRIPTION, description)
+            putExtra(TermuxConstants.EXTRA_PENDING_INTENT, pendingIntent)
         }
 
-        val startError = runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        val dispatchFailure: TermuxCommandOutput? = try {
+            val component = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(runIntent)
             } else {
                 context.startService(runIntent)
             }
-            null
-        }.getOrElse { it.message ?: "Failed to invoke Termux RUN_COMMAND service." }
+            if (component == null) {
+                TermuxCommandOutput(
+                    executed = false,
+                    exitCode = -1,
+                    stdout = "",
+                    stderr = "",
+                    errorCode = TermuxErrorCode.TERMUX_SERVICE_UNAVAILABLE,
+                    errorMessage = "Android could not resolve or start ${TermuxConstants.RUN_COMMAND_SERVICE_NAME}.",
+                    recoveryAction = "Ensure Termux v0.118+ from F-Droid is installed and has been opened at least once.",
+                    durationMs = System.currentTimeMillis() - startMs
+                )
+            } else {
+                null
+            }
+        } catch (se: SecurityException) {
+            TermuxCommandOutput(
+                executed = false,
+                exitCode = -1,
+                stdout = "",
+                stderr = "",
+                errorCode = TermuxErrorCode.RUN_COMMAND_PERMISSION_MISSING,
+                errorMessage = "SecurityException invoking Termux: ${se.message ?: "RUN_COMMAND permission denied."}",
+                recoveryAction = "Grant 'Run commands in Termux environment' in LoopCast App Info -> Permissions -> Additional permissions.",
+                durationMs = System.currentTimeMillis() - startMs
+            )
+        } catch (anfe: ActivityNotFoundException) {
+            TermuxCommandOutput(
+                executed = false,
+                exitCode = -1,
+                stdout = "",
+                stderr = "",
+                errorCode = TermuxErrorCode.TERMUX_SERVICE_UNAVAILABLE,
+                errorMessage = "Termux RunCommandService was not found: ${anfe.message}",
+                recoveryAction = "Install the latest official Termux build from F-Droid (v0.118+).",
+                durationMs = System.currentTimeMillis() - startMs
+            )
+        } catch (ise: IllegalStateException) {
+            TermuxCommandOutput(
+                executed = false,
+                exitCode = -1,
+                stdout = "",
+                stderr = "",
+                errorCode = TermuxErrorCode.TERMUX_SERVICE_UNAVAILABLE,
+                errorMessage = "Android blocked starting Termux service in background: ${ise.message}",
+                recoveryAction = "Keep LoopCast in the foreground when verifying and disable battery optimization for Termux.",
+                durationMs = System.currentTimeMillis() - startMs
+            )
+        } catch (t: Throwable) {
+            TermuxCommandOutput(
+                executed = false,
+                exitCode = -1,
+                stdout = "",
+                stderr = "",
+                errorCode = TermuxErrorCode.TERMUX_SERVICE_UNAVAILABLE,
+                errorMessage = "Failed to launch Termux RunCommandService: ${t.message ?: t::class.java.simpleName}",
+                recoveryAction = "Open Termux once, verify allow-external-apps = true, and retry.",
+                durationMs = System.currentTimeMillis() - startMs
+            )
+        }
 
-        if (startError != null) {
+        if (dispatchFailure != null) {
             pendingRequests.remove(requestId)
+            return dispatchFailure
+        }
+
+        val result = withTimeoutOrNull(timeoutMs) { deferred.await() }
+        pendingRequests.remove(requestId)
+        val elapsed = System.currentTimeMillis() - startMs
+
+        if (result == null) {
             return TermuxCommandOutput(
                 executed = false,
                 exitCode = -1,
                 stdout = "",
                 stderr = "",
-                errorMessage = "$startError Ensure allow-external-apps=true is set in ~/.termux/termux.properties."
+                errorCode = TermuxErrorCode.COMMAND_TIMEOUT,
+                errorMessage = "Timed out after ${timeoutMs / 1000}s waiting for Termux RUN_COMMAND response.",
+                recoveryAction = "Most common cause: 'allow-external-apps = true' is missing or disabled in ~/.termux/termux.properties, or Termux has not reloaded settings. Run the fix command in Termux, execute 'termux-reload-settings', and disable battery optimization for Termux.",
+                durationMs = elapsed
             )
         }
 
-        val result = withTimeoutOrNull(timeoutMs) { deferred.await() }
-        pendingRequests.remove(requestId)
-        return result ?: TermuxCommandOutput(
-            executed = false,
-            exitCode = -1,
-            stdout = "",
-            stderr = "",
-            errorMessage = "Timed out waiting for Termux response. Verify allow-external-apps=true in ~/.termux/termux.properties."
-        )
+        return result.copy(durationMs = elapsed)
     }
-
-    suspend fun inspectEnvironment(): TermuxEnvironmentStatus {
-        val installed = isTermuxInstalled()
-        val permission = hasRunCommandPermission()
-        if (!installed) {
-            return TermuxEnvironmentStatus(
-                termuxInstalled = false,
-                runCommandPermissionGranted = permission,
-                lastCheckedAt = System.currentTimeMillis(),
-                diagnosticMessage = "Termux is not installed. Install the F-Droid Termux build to enable Mobile Only processing."
-            )
-        }
-        if (!permission) {
-            return TermuxEnvironmentStatus(
-                termuxInstalled = true,
-                runCommandPermissionGranted = false,
-                lastCheckedAt = System.currentTimeMillis(),
-                diagnosticMessage = "Termux detected, but RUN_COMMAND permission is not granted yet. Grant permission and enable allow-external-apps=true."
-            )
-        }
-
-        val probeFfmpeg = runExecutable(
-            executablePath = "$TERMUX_BIN/ffmpeg",
-            arguments = listOf("-version"),
-            timeoutMs = 8000L
-        )
-        val ffmpegOk = probeFfmpeg.executed && probeFfmpeg.exitCode == 0
-        val ffmpegVer = if (ffmpegOk) probeFfmpeg.stdout.lineSequence().firstOrNull()?.trim() else null
-
-        val probeYtdlp = runExecutable(
-            executablePath = "$TERMUX_BIN/yt-dlp",
-            arguments = listOf("--version"),
-            timeoutMs = 8000L
-        )
-        val ytdlpOk = probeYtdlp.executed && probeYtdlp.exitCode == 0
-        val ytdlpVer = if (ytdlpOk) probeYtdlp.stdout.trim().take(32) else null
-
-        val probePython = runExecutable(
-            executablePath = "$TERMUX_BIN/python3",
-            arguments = listOf("--version"),
-            timeoutMs = 8000L
-        )
-        val pythonOk = probePython.executed && probePython.exitCode == 0
-        val pythonVer = if (pythonOk) probePython.stdout.trim().take(32) else null
-
-        val detectedEncoders = mutableListOf<String>()
-        if (ffmpegOk) {
-            val encProbe = runExecutable(
-                executablePath = "$TERMUX_BIN/ffmpeg",
-                arguments = listOf("-hide_banner", "-encoders"),
-                timeoutMs = 8000L
-            )
-            if (encProbe.executed && encProbe.exitCode == 0) {
-                listOf("h264_mediacodec", "hevc_mediacodec", "libx264", "libx265", "aac", "libmp3lame").forEach { enc ->
-                    if (encProbe.stdout.contains(enc)) detectedEncoders += enc
-                }
-            }
-        }
-
-        val commOk = probeFfmpeg.executed || probeYtdlp.executed || probePython.executed
-        val summary = when {
-            ffmpegOk && ytdlpOk && pythonOk ->
-                "Termux Mobile Engine verified and ready (${detectedEncoders.joinToString(", ").ifEmpty { "libx264" }})."
-            !commOk ->
-                probeFfmpeg.errorMessage ?: "Could not communicate with Termux. Enable allow-external-apps=true in ~/.termux/termux.properties."
-            else -> buildString {
-                append("Partial setup: ")
-                if (!ffmpegOk) append("FFmpeg missing; ")
-                if (!ytdlpOk) append("yt-dlp missing; ")
-                if (!pythonOk) append("Python missing; ")
-                append("run the bootstrap setup script inside Termux.")
-            }
-        }
-
-        return TermuxEnvironmentStatus(
-            termuxInstalled = true,
-            runCommandPermissionGranted = true,
-            ffmpegAvailable = ffmpegOk,
-            ffmpegVersion = ffmpegVer,
-            ytdlpAvailable = ytdlpOk,
-            ytdlpVersion = ytdlpVer,
-            pythonAvailable = pythonOk,
-            pythonVersion = pythonVer,
-            communicationVerified = commOk,
-            detectedEncoders = detectedEncoders,
-            lastCheckedAt = System.currentTimeMillis(),
-            diagnosticMessage = summary
-        )
-    }
-
-    fun getBootstrapScript(): String = """
-        mkdir -p ~/.termux ~/loopcast/media ~/loopcast/downloads ~/loopcast/recordings ~/loopcast/converted
-        grep -q "allow-external-apps" ~/.termux/termux.properties 2>/dev/null || echo "allow-external-apps = true" >> ~/.termux/termux.properties
-        pkg update -y && pkg install -y ffmpeg python
-        pip install -U yt-dlp
-        termux-setup-storage
-        termux-reload-settings
-    """.trimIndent()
 
     companion object {
-        const val TERMUX_PACKAGE = "com.termux"
-        const val TERMUX_RUN_COMMAND_PERMISSION = "com.termux.permission.RUN_COMMAND"
-        const val ACTION_RUN_COMMAND = "com.termux.RUN_COMMAND"
-        const val TERMUX_RUN_COMMAND_SERVICE = "com.termux.app.RunCommandService"
-        const val EXTRA_COMMAND_PATH = "com.termux.RUN_COMMAND_PATH"
-        const val EXTRA_ARGUMENTS = "com.termux.RUN_COMMAND_ARGUMENTS"
-        const val EXTRA_WORKDIR = "com.termux.RUN_COMMAND_WORKDIR"
-        const val EXTRA_BACKGROUND = "com.termux.RUN_COMMAND_BACKGROUND"
-        const val EXTRA_PENDING_INTENT = "com.termux.RUN_COMMAND_PENDING_INTENT"
-        const val EXTRA_REQUEST_ID = "loopcast_request_id"
-        const val TERMUX_BIN = "/data/data/com.termux/files/usr/bin"
-        const val TERMUX_HOME = "/data/data/com.termux/files/home"
-
+        private val requestCounter = AtomicInteger(1000)
         private val pendingRequests = ConcurrentHashMap<String, CompletableDeferred<TermuxCommandOutput>>()
 
         fun deliverResult(
@@ -255,14 +192,1016 @@ class TermuxBridge(private val context: Context) {
             errMsg: String
         ) {
             val deferred = pendingRequests.remove(requestId) ?: return
+            val internalOk = TermuxResultReceiver.isInternalSuccess(errCode, errMsg)
+            val classifiedError = classifyTermuxError(internalOk, exitCode, stderr, errMsg)
             deferred.complete(
                 TermuxCommandOutput(
-                    executed = errCode == 0,
+                    executed = internalOk,
                     exitCode = exitCode,
                     stdout = stdout,
                     stderr = stderr,
-                    errorMessage = if (errCode != 0) errMsg.ifBlank { "Termux error code $errCode" } else null
+                    errorCode = classifiedError.first,
+                    errorMessage = if (!internalOk) {
+                        errMsg.ifBlank { "Termux internal error (code $errCode)." }
+                    } else if (exitCode != 0) {
+                        stderr.lineSequence().firstOrNull { it.isNotBlank() }
+                            ?: "Command exited with code $exitCode."
+                    } else {
+                        null
+                    },
+                    recoveryAction = classifiedError.second
                 )
+            )
+        }
+
+        private fun classifyTermuxError(
+            internalOk: Boolean,
+            exitCode: Int,
+            stderr: String,
+            errMsg: String
+        ): Pair<TermuxErrorCode, String?> {
+            val combined = "$errMsg\n$stderr".lowercase()
+            return when {
+                combined.contains("allow-external-apps") || combined.contains("external apps") ->
+                    TermuxErrorCode.EXTERNAL_APPS_DISABLED to
+                        "Open Termux, set 'allow-external-apps = true' in ~/.termux/termux.properties, then run 'termux-reload-settings'."
+                combined.contains("permission") && combined.contains("run_command") ->
+                    TermuxErrorCode.RUN_COMMAND_PERMISSION_MISSING to
+                        "Grant 'Run commands in Termux environment' in Android App Info -> Permissions -> Additional permissions."
+                !internalOk ->
+                    TermuxErrorCode.TERMUX_SERVICE_UNAVAILABLE to
+                        "Verify Termux v0.118+ from F-Droid is installed, open Termux once, and ensure the requested executable exists."
+                exitCode != 0 ->
+                    TermuxErrorCode.COMMAND_EXECUTION_FAILED to
+                        "Inspect the command output in Engine Logs and verify the required Termux package is installed."
+                else -> TermuxErrorCode.NONE to null
+            }
+        }
+    }
+}
+
+/**
+ * Production Termux RUN_COMMAND integration bridge.
+ * Performs real 10-point environment verification, enforces TermuxSecurityPolicy + explicit consent,
+ * verifies executable paths before execution, and never simulates or hardcodes success.
+ */
+class TermuxBridge(
+    private val permissionManager: TermuxPermissionManager,
+    private val transport: TermuxCommandTransport,
+    private val consentProvider: () -> Boolean = { false }
+) {
+    constructor(
+        context: Context,
+        consentProvider: () -> Boolean = { false }
+    ) : this(
+        permissionManager = TermuxPermissionManager(context),
+        transport = AndroidTermuxCommandTransport(context),
+        consentProvider = consentProvider
+    )
+
+    private val verifiedBinaries = ConcurrentHashMap<String, Boolean>()
+
+    fun inspectPermissionSnapshot(
+        hasRequestedOnce: Boolean = false,
+        shouldShowRationale: Boolean = false
+    ): TermuxPermissionSnapshot = permissionManager.inspect(hasRequestedOnce, shouldShowRationale)
+
+    fun isTermuxInstalled(): Boolean = permissionManager.inspect().termuxInstalled
+
+    fun hasRunCommandPermission(): Boolean = permissionManager.inspect().permissionGranted
+
+    /**
+     * Quick synchronous refresh of Termux installation and RUN_COMMAND permission state
+     * (used immediately on Activity ON_RESUME when returning from Android Settings).
+     */
+    fun buildQuickPermissionRefreshStatus(
+        previous: TermuxEnvironmentStatus,
+        userConsentGranted: Boolean,
+        hasRequestedOnce: Boolean,
+        shouldShowRationale: Boolean
+    ): TermuxEnvironmentStatus {
+        val snap = permissionManager.inspect(hasRequestedOnce, shouldShowRationale)
+        val canProceed = snap.permissionGranted && snap.isTermuxCompatible && userConsentGranted
+        if (!canProceed) {
+            return buildBlockedStatus(snap, userConsentGranted)
+        }
+        // Keep existing verified binary results only if permission remained granted; otherwise require re-verify
+        val updatedChecks = if (previous.checks.isEmpty() || !previous.runCommandPermissionGranted) {
+            buildPendingVerificationChecks(snap, userConsentGranted, inProgress = false)
+        } else {
+            previous.checks
+        }
+        return previous.copy(
+            termuxInstalled = snap.termuxInstalled,
+            termuxVersionName = snap.termuxVersionName,
+            termuxCompatible = snap.isTermuxCompatible,
+            permissionDeclaredInApk = snap.permissionDeclaredInApk,
+            permissionDefinedByTermux = snap.permissionDefinedByTermux,
+            runCommandPermissionGranted = snap.permissionGranted,
+            permissionState = snap.state,
+            userConsentGranted = userConsentGranted,
+            checks = updatedChecks,
+            diagnosticMessage = if (previous.communicationVerified) {
+                previous.diagnosticMessage
+            } else {
+                "Permission verified. Tap Verify Now to run real Termux environment & binary checks."
+            }
+        )
+    }
+
+    fun buildInProgressStatus(
+        userConsentGranted: Boolean,
+        hasRequestedOnce: Boolean,
+        shouldShowRationale: Boolean
+    ): TermuxEnvironmentStatus {
+        val snap = permissionManager.inspect(hasRequestedOnce, shouldShowRationale)
+        return TermuxEnvironmentStatus(
+            termuxInstalled = snap.termuxInstalled,
+            termuxVersionName = snap.termuxVersionName,
+            termuxCompatible = snap.isTermuxCompatible,
+            permissionDeclaredInApk = snap.permissionDeclaredInApk,
+            permissionDefinedByTermux = snap.permissionDefinedByTermux,
+            runCommandPermissionGranted = snap.permissionGranted,
+            permissionState = snap.state,
+            userConsentGranted = userConsentGranted,
+            checks = buildPendingVerificationChecks(snap, userConsentGranted, inProgress = true),
+            isVerifying = true,
+            lastCheckedAt = System.currentTimeMillis(),
+            diagnosticMessage = "Running real Termux RUN_COMMAND verification checks..."
+        )
+    }
+
+    /**
+     * Executes an allowlisted Termux binary using official RUN_COMMAND argument arrays.
+     * Enforces explicit user consent, path validation, and optional executable existence pre-check.
+     */
+    suspend fun runExecutable(
+        executablePath: String,
+        arguments: List<String>,
+        workDir: String = TermuxConstants.TERMUX_HOME,
+        background: Boolean = true,
+        timeoutMs: Long = 15_000L,
+        label: String = "LoopCast Command",
+        description: String = "Approved LoopCast Studio operation",
+        verifyBinaryExistsFirst: Boolean = true
+    ): TermuxCommandOutput {
+        val snap = permissionManager.inspect()
+        if (!snap.permissionDeclaredInApk) {
+            return TermuxCommandOutput(
+                executed = false,
+                exitCode = -1,
+                stdout = "",
+                stderr = "",
+                errorCode = TermuxErrorCode.PERMISSION_NOT_DECLARED_IN_APK,
+                errorMessage = snap.summary,
+                recoveryAction = snap.recoveryAction
+            )
+        }
+        if (!snap.termuxInstalled) {
+            return TermuxCommandOutput(
+                executed = false,
+                exitCode = -1,
+                stdout = "",
+                stderr = "",
+                errorCode = TermuxErrorCode.TERMUX_NOT_INSTALLED,
+                errorMessage = snap.summary,
+                recoveryAction = snap.recoveryAction
+            )
+        }
+        if (!snap.isTermuxCompatible) {
+            return TermuxCommandOutput(
+                executed = false,
+                exitCode = -1,
+                stdout = "",
+                stderr = "",
+                errorCode = TermuxErrorCode.TERMUX_INCOMPATIBLE,
+                errorMessage = snap.summary,
+                recoveryAction = snap.recoveryAction
+            )
+        }
+        if (!snap.permissionGranted) {
+            return TermuxCommandOutput(
+                executed = false,
+                exitCode = -1,
+                stdout = "",
+                stderr = "",
+                errorCode = TermuxErrorCode.RUN_COMMAND_PERMISSION_MISSING,
+                errorMessage = snap.summary,
+                recoveryAction = snap.recoveryAction
+            )
+        }
+
+        val consent = consentProvider()
+        val policyCheck = TermuxSecurityPolicy.validateApprovedCommand(
+            executablePath = executablePath,
+            arguments = arguments,
+            workDir = workDir,
+            userConsentGranted = consent,
+            isInternalDiagnosticScript = false
+        )
+        if (policyCheck is TermuxSecurityPolicy.ValidationResult.Rejected) {
+            val code = if (!consent) TermuxErrorCode.USER_CONSENT_REQUIRED else TermuxErrorCode.COMMAND_EXECUTION_FAILED
+            return TermuxCommandOutput(
+                executed = false,
+                exitCode = -1,
+                stdout = "",
+                stderr = "",
+                errorCode = code,
+                errorMessage = policyCheck.reason,
+                recoveryAction = if (!consent) {
+                    "Enable 'Authorize Termux Command Execution' in Mobile Processing Engine Setup."
+                } else {
+                    "Verify the requested file paths and operation parameters."
+                }
+            )
+        }
+
+        // Pre-verify executable path exists in Termux before dispatching operational command
+        if (verifyBinaryExistsFirst && verifiedBinaries[executablePath] != true) {
+            val exists = checkExecutablePathExists(executablePath, consent)
+            if (!exists.first) {
+                return exists.second
+            }
+            verifiedBinaries[executablePath] = true
+        }
+
+        return transport.execute(
+            executablePath = executablePath,
+            arguments = arguments,
+            workDir = workDir,
+            background = background,
+            label = label,
+            description = description,
+            timeoutMs = timeoutMs
+        )
+    }
+
+    private suspend fun checkExecutablePathExists(
+        executablePath: String,
+        consentGranted: Boolean
+    ): Pair<Boolean, TermuxCommandOutput> {
+        val script = "if [ -x \"\$1\" ]; then echo EXISTS; else echo MISSING; fi"
+        val args = listOf("-c", script, "loopcast_bin_check", executablePath)
+        val policy = TermuxSecurityPolicy.validateApprovedCommand(
+            executablePath = TermuxConstants.SH_PATH,
+            arguments = args,
+            workDir = TermuxConstants.TERMUX_HOME,
+            userConsentGranted = consentGranted,
+            isInternalDiagnosticScript = true
+        )
+        if (policy is TermuxSecurityPolicy.ValidationResult.Rejected) {
+            return false to TermuxCommandOutput(
+                executed = false,
+                exitCode = -1,
+                stdout = "",
+                stderr = "",
+                errorCode = TermuxErrorCode.COMMAND_EXECUTION_FAILED,
+                errorMessage = policy.reason
+            )
+        }
+        val res = transport.execute(
+            executablePath = TermuxConstants.SH_PATH,
+            arguments = args,
+            workDir = TermuxConstants.TERMUX_HOME,
+            background = true,
+            label = "LoopCast Binary Check",
+            description = "Verify required Termux executable exists",
+            timeoutMs = 8_000L
+        )
+        if (!res.executed) return false to res
+        if (res.stdout.trim() == "EXISTS") {
+            return true to res
+        }
+        val missingCode = when (executablePath) {
+            TermuxConstants.FFMPEG_PATH -> TermuxErrorCode.FFMPEG_MISSING
+            TermuxConstants.PYTHON_PATH -> TermuxErrorCode.PYTHON_MISSING
+            TermuxConstants.YT_DLP_PATH -> TermuxErrorCode.YT_DLP_MISSING
+            else -> TermuxErrorCode.COMMAND_EXECUTION_FAILED
+        }
+        val recovery = when (missingCode) {
+            TermuxErrorCode.FFMPEG_MISSING -> "Open Termux and run: pkg update -y && pkg install -y ffmpeg"
+            TermuxErrorCode.PYTHON_MISSING -> "Open Termux and run: pkg update -y && pkg install -y python"
+            TermuxErrorCode.YT_DLP_MISSING -> "Open Termux and run: pip install -U yt-dlp"
+            else -> "Install the missing Termux package and tap Verify Now."
+        }
+        return false to TermuxCommandOutput(
+            executed = false,
+            exitCode = 127,
+            stdout = res.stdout,
+            stderr = res.stderr,
+            errorCode = missingCode,
+            errorMessage = "Required executable not found or not executable: $executablePath",
+            recoveryAction = recovery
+        )
+    }
+
+    /**
+     * Full 10-point real Termux Mobile Processing Engine verification:
+     * 1. Termux package installation & compatibility
+     * 2. RUN_COMMAND permission (APK declaration + Termux definition + grant status)
+     * 3. External application execution configuration (~/.termux/termux.properties)
+     * 4. FFmpeg installation and version (/data/data/com.termux/files/usr/bin/ffmpeg)
+     * 5. Python installation and version (/data/data/com.termux/files/usr/bin/python)
+     * 6. yt-dlp installation and version (/data/data/com.termux/files/usr/bin/yt-dlp)
+     * 7. LoopCast media directories (~/loopcast/{media,downloads,recordings,converted})
+     * 8. Storage read/write functionality
+     * 9. Termux communication (round-trip nonce verification)
+     * 10. Actual command execution result
+     */
+    suspend fun inspectEnvironment(
+        userConsentGranted: Boolean = consentProvider(),
+        hasRequestedOnce: Boolean = false,
+        shouldShowRationale: Boolean = false
+    ): TermuxEnvironmentStatus {
+        verifiedBinaries.clear()
+        val snap = permissionManager.inspect(hasRequestedOnce, shouldShowRationale)
+
+        if (!snap.permissionDeclaredInApk || !snap.termuxInstalled || !snap.isTermuxCompatible || !snap.permissionGranted || !userConsentGranted) {
+            return buildBlockedStatus(snap, userConsentGranted)
+        }
+
+        // Step A: Real round-trip communication + external apps + directories + storage R/W + binary existence probe
+        val probeNonce = UUID.randomUUID().toString().replace("-", "").take(12)
+        val probeArgs = listOf("-c", STATIC_ENV_PROBE_SCRIPT, "loopcast_env_probe", probeNonce)
+        val probeRes = transport.execute(
+            executablePath = TermuxConstants.SH_PATH,
+            arguments = probeArgs,
+            workDir = TermuxConstants.TERMUX_HOME,
+            background = true,
+            label = "LoopCast Environment Probe",
+            description = "Verify Termux communication, external-apps config, workspace directories, and binary paths",
+            timeoutMs = 12_000L
+        )
+
+        if (!probeRes.executed || probeRes.exitCode != 0) {
+            return buildCommunicationFailedStatus(snap, userConsentGranted, probeRes)
+        }
+
+        val parsed = parseProbeOutput(probeRes.stdout)
+        val commOk = parsed["NONCE"] == probeNonce
+        if (!commOk) {
+            return buildCommunicationFailedStatus(
+                snap,
+                userConsentGranted,
+                probeRes.copy(
+                    executed = false,
+                    errorCode = TermuxErrorCode.COMMAND_EXECUTION_FAILED,
+                    errorMessage = "Termux responded, but the verification token did not match expected round-trip output.",
+                    recoveryAction = "Ensure Termux is updated (F-Droid v0.118+) and run the setup script inside Termux."
+                )
+            )
+        }
+
+        val externalAppsState = parsed["EXTERNAL_APPS"] ?: "missing"
+        val externalAppsOk = externalAppsState == "true"
+        val externalAppsDetail = when (externalAppsState) {
+            "true" -> "allow-external-apps = true confirmed in ~/.termux/termux.properties"
+            "false" -> "allow-external-apps is set to false in ~/.termux/termux.properties"
+            else -> "allow-external-apps entry missing or commented out in ~/.termux/termux.properties"
+        }
+
+        val dirMap = linkedMapOf(
+            "~/loopcast/media" to (parsed["DIR_MEDIA"] == "true"),
+            "~/loopcast/downloads" to (parsed["DIR_DOWNLOADS"] == "true"),
+            "~/loopcast/recordings" to (parsed["DIR_RECORDINGS"] == "true"),
+            "~/loopcast/converted" to (parsed["DIR_CONVERTED"] == "true")
+        )
+        val dirsOk = dirMap.values.all { it }
+        val storageRwOk = parsed["STORAGE_RW_OK"] == "true"
+        val sharedStorageLinked = parsed["SHARED_STORAGE_LINKED"] == "true"
+
+        val ffmpegExists = parsed["FFMPEG_EXISTS"] == "true"
+        val pythonExists = parsed["PYTHON_EXISTS"] == "true"
+        val ytdlpExists = parsed["YTDLP_EXISTS"] == "true"
+
+        verifiedBinaries[TermuxConstants.FFMPEG_PATH] = ffmpegExists
+        verifiedBinaries[TermuxConstants.PYTHON_PATH] = pythonExists
+        verifiedBinaries[TermuxConstants.YT_DLP_PATH] = ytdlpExists
+
+        // Step B: Execute actual verified binaries directly (never via shell concatenation!)
+        val ffmpegRun = if (ffmpegExists) {
+            transport.execute(
+                executablePath = TermuxConstants.FFMPEG_PATH,
+                arguments = listOf("-version"),
+                workDir = TermuxConstants.TERMUX_HOME,
+                background = true,
+                label = "Verify FFmpeg",
+                description = "Check installed FFmpeg version",
+                timeoutMs = 10_000L
+            )
+        } else null
+
+        val ffmpegOk = ffmpegRun != null && ffmpegRun.executed && ffmpegRun.exitCode == 0 && ffmpegRun.stdout.isNotBlank()
+        val ffmpegVer = if (ffmpegOk) {
+            ffmpegRun!!.stdout.lineSequence().firstOrNull { it.isNotBlank() }?.trim()?.take(72)
+        } else null
+
+        val pythonRun = if (pythonExists) {
+            transport.execute(
+                executablePath = TermuxConstants.PYTHON_PATH,
+                arguments = listOf("--version"),
+                workDir = TermuxConstants.TERMUX_HOME,
+                background = true,
+                label = "Verify Python",
+                description = "Check installed Python version",
+                timeoutMs = 10_000L
+            )
+        } else null
+
+        val pythonOutput = ((pythonRun?.stdout.orEmpty()) + "\n" + (pythonRun?.stderr.orEmpty())).trim()
+        val pythonOk = pythonRun != null && pythonRun.executed && pythonRun.exitCode == 0 && pythonOutput.isNotBlank()
+        val pythonVer = if (pythonOk) pythonOutput.lineSequence().firstOrNull { it.isNotBlank() }?.trim()?.take(48) else null
+
+        val ytdlpRun = if (ytdlpExists) {
+            transport.execute(
+                executablePath = TermuxConstants.YT_DLP_PATH,
+                arguments = listOf("--version"),
+                workDir = TermuxConstants.TERMUX_HOME,
+                background = true,
+                label = "Verify yt-dlp",
+                description = "Check installed yt-dlp version",
+                timeoutMs = 10_000L
+            )
+        } else null
+
+        val ytdlpOk = ytdlpRun != null && ytdlpRun.executed && ytdlpRun.exitCode == 0 && ytdlpRun.stdout.isNotBlank()
+        val ytdlpVer = if (ytdlpOk) ytdlpRun!!.stdout.lineSequence().firstOrNull { it.isNotBlank() }?.trim()?.take(48) else null
+
+        // Real encoder detection when FFmpeg is working
+        val detectedEncoders = mutableListOf<String>()
+        if (ffmpegOk) {
+            val encRun = transport.execute(
+                executablePath = TermuxConstants.FFMPEG_PATH,
+                arguments = listOf("-hide_banner", "-encoders"),
+                workDir = TermuxConstants.TERMUX_HOME,
+                background = true,
+                label = "Probe FFmpeg Encoders",
+                description = "Detect available video and audio encoders",
+                timeoutMs = 10_000L
+            )
+            if (encRun.executed && encRun.exitCode == 0) {
+                listOf("h264_mediacodec", "hevc_mediacodec", "libx264", "libx265", "aac", "libmp3lame", "libopus").forEach { enc ->
+                    if (encRun.stdout.contains(enc)) detectedEncoders += enc
+                }
+            }
+        }
+
+        val successfulRuns = listOfNotNull(
+            if (ffmpegOk) "ffmpeg(0)" else null,
+            if (pythonOk) "python(0)" else null,
+            if (ytdlpOk) "yt-dlp(0)" else null
+        )
+        val failedRuns = listOfNotNull(
+            if (ffmpegRun != null && !ffmpegOk) "ffmpeg(exit ${ffmpegRun.exitCode})" else null,
+            if (pythonRun != null && !pythonOk) "python(exit ${pythonRun.exitCode})" else null,
+            if (ytdlpRun != null && !ytdlpOk) "yt-dlp(exit ${ytdlpRun.exitCode})" else null
+        )
+        val commandExecutionVerified = ffmpegOk && pythonOk && ytdlpOk
+        val execSummary = when {
+            commandExecutionVerified ->
+                "All live command runs succeeded: ${successfulRuns.joinToString(", ")} (${probeRes.durationMs}ms probe)"
+            successfulRuns.isNotEmpty() ->
+                "Partial execution: ok=[${successfulRuns.joinToString(", ")}]${if (failedRuns.isNotEmpty()) ", failed=[${failedRuns.joinToString(", ")}]" else ""}"
+            failedRuns.isNotEmpty() ->
+                "Command execution failed: ${failedRuns.joinToString(", ")}"
+            else ->
+                "No target binaries available to execute yet."
+        }
+
+        val checks = buildList {
+            // 1. Termux package installation
+            add(
+                TermuxDiagnosticItem(
+                    id = "termux_install",
+                    title = "1. Termux Package Installed",
+                    state = DiagnosticCheckState.VERIFIED,
+                    detail = "com.termux ${snap.termuxVersionName ?: ""} (RunCommandService verified)".trim()
+                )
+            )
+            // 2. RUN_COMMAND permission
+            add(
+                TermuxDiagnosticItem(
+                    id = "run_command_perm",
+                    title = "2. RUN_COMMAND Permission",
+                    state = DiagnosticCheckState.VERIFIED,
+                    detail = "Declared in APK & granted by Android"
+                )
+            )
+            // 3. External application execution config
+            add(
+                TermuxDiagnosticItem(
+                    id = "external_apps",
+                    title = "3. External Apps Configuration",
+                    state = if (externalAppsOk) DiagnosticCheckState.VERIFIED else DiagnosticCheckState.ACTION_REQUIRED,
+                    detail = externalAppsDetail,
+                    recoveryAction = if (externalAppsOk) null else "Open Termux, set 'allow-external-apps = true' in ~/.termux/termux.properties, and run 'termux-reload-settings'. LoopCast cannot modify Termux's private config automatically.",
+                    errorCode = if (externalAppsOk) TermuxErrorCode.NONE else TermuxErrorCode.EXTERNAL_APPS_DISABLED
+                )
+            )
+            // 4. FFmpeg installation and version
+            add(
+                TermuxDiagnosticItem(
+                    id = "ffmpeg",
+                    title = "4. FFmpeg Binary & Version",
+                    state = if (ffmpegOk) DiagnosticCheckState.VERIFIED else DiagnosticCheckState.FAILED,
+                    detail = when {
+                        ffmpegOk -> ffmpegVer ?: TermuxConstants.FFMPEG_PATH
+                        !ffmpegExists -> "Missing: ${TermuxConstants.FFMPEG_PATH}"
+                        else -> ffmpegRun?.errorMessage ?: "FFmpeg execution failed (exit ${ffmpegRun?.exitCode})"
+                    },
+                    recoveryAction = if (ffmpegOk) null else "Open Termux and run: pkg update -y && pkg install -y ffmpeg",
+                    errorCode = if (ffmpegOk) TermuxErrorCode.NONE else if (!ffmpegExists) TermuxErrorCode.FFMPEG_MISSING else TermuxErrorCode.COMMAND_EXECUTION_FAILED
+                )
+            )
+            // 5. Python installation and version
+            add(
+                TermuxDiagnosticItem(
+                    id = "python",
+                    title = "5. Python Binary & Version",
+                    state = if (pythonOk) DiagnosticCheckState.VERIFIED else DiagnosticCheckState.FAILED,
+                    detail = when {
+                        pythonOk -> pythonVer ?: TermuxConstants.PYTHON_PATH
+                        !pythonExists -> "Missing: ${TermuxConstants.PYTHON_PATH}"
+                        else -> pythonRun?.errorMessage ?: "Python execution failed (exit ${pythonRun?.exitCode})"
+                    },
+                    recoveryAction = if (pythonOk) null else "Open Termux and run: pkg update -y && pkg install -y python",
+                    errorCode = if (pythonOk) TermuxErrorCode.NONE else if (!pythonExists) TermuxErrorCode.PYTHON_MISSING else TermuxErrorCode.COMMAND_EXECUTION_FAILED
+                )
+            )
+            // 6. yt-dlp installation and version
+            add(
+                TermuxDiagnosticItem(
+                    id = "yt_dlp",
+                    title = "6. yt-dlp Binary & Version",
+                    state = if (ytdlpOk) DiagnosticCheckState.VERIFIED else DiagnosticCheckState.FAILED,
+                    detail = when {
+                        ytdlpOk -> "yt-dlp $ytdlpVer"
+                        !ytdlpExists -> "Missing: ${TermuxConstants.YT_DLP_PATH}"
+                        else -> ytdlpRun?.errorMessage ?: "yt-dlp execution failed (exit ${ytdlpRun?.exitCode})"
+                    },
+                    recoveryAction = if (ytdlpOk) null else "Open Termux and run: pip install -U yt-dlp",
+                    errorCode = if (ytdlpOk) TermuxErrorCode.NONE else if (!ytdlpExists) TermuxErrorCode.YT_DLP_MISSING else TermuxErrorCode.COMMAND_EXECUTION_FAILED
+                )
+            )
+            // 7. LoopCast media directories
+            val missingDirs = dirMap.filterValues { !it }.keys
+            add(
+                TermuxDiagnosticItem(
+                    id = "loopcast_dirs",
+                    title = "7. LoopCast Media Directories",
+                    state = if (dirsOk) DiagnosticCheckState.VERIFIED else DiagnosticCheckState.FAILED,
+                    detail = if (dirsOk) {
+                        "Verified: media, downloads, recordings, converted"
+                    } else {
+                        "Unavailable: ${missingDirs.joinToString(", ")}"
+                    },
+                    recoveryAction = if (dirsOk) null else "Open Termux and run: mkdir -p ~/loopcast/media ~/loopcast/downloads ~/loopcast/recordings ~/loopcast/converted",
+                    errorCode = if (dirsOk) TermuxErrorCode.NONE else TermuxErrorCode.STORAGE_PROBLEM
+                )
+            )
+            // 8. Storage read/write functionality
+            add(
+                TermuxDiagnosticItem(
+                    id = "storage_rw",
+                    title = "8. Storage Read/Write Test",
+                    state = if (storageRwOk) DiagnosticCheckState.VERIFIED else DiagnosticCheckState.FAILED,
+                    detail = when {
+                        storageRwOk && sharedStorageLinked -> "Read/write verified + ~/storage linked"
+                        storageRwOk -> "Workspace read/write verified (optional: run termux-setup-storage for shared storage)"
+                        else -> "Failed read/write probe in ~/loopcast directories"
+                    },
+                    recoveryAction = if (storageRwOk) null else "Open Termux, run 'termux-setup-storage', grant Termux Android storage permission, and verify free disk space.",
+                    errorCode = if (storageRwOk) TermuxErrorCode.NONE else TermuxErrorCode.STORAGE_PROBLEM
+                )
+            )
+            // 9. Termux communication
+            add(
+                TermuxDiagnosticItem(
+                    id = "termux_comm",
+                    title = "9. Termux RUN_COMMAND Communication",
+                    state = DiagnosticCheckState.VERIFIED,
+                    detail = "Verified round-trip PendingIntent callback (${probeRes.durationMs}ms)"
+                )
+            )
+            // 10. Actual command execution result
+            add(
+                TermuxDiagnosticItem(
+                    id = "cmd_exec",
+                    title = "10. Live Command Execution Result",
+                    state = when {
+                        commandExecutionVerified -> DiagnosticCheckState.VERIFIED
+                        successfulRuns.isNotEmpty() -> DiagnosticCheckState.ACTION_REQUIRED
+                        else -> DiagnosticCheckState.FAILED
+                    },
+                    detail = execSummary,
+                    recoveryAction = if (commandExecutionVerified) null else "Install any missing binaries (FFmpeg, Python, yt-dlp) using the bootstrap script in Termux and tap Verify Now.",
+                    errorCode = if (commandExecutionVerified) TermuxErrorCode.NONE else TermuxErrorCode.COMMAND_EXECUTION_FAILED
+                )
+            )
+        }
+
+        val firstIssue = checks.firstOrNull { it.state != DiagnosticCheckState.VERIFIED }
+        val passedCount = checks.count { it.state == DiagnosticCheckState.VERIFIED }
+        val summary = if (firstIssue == null) {
+            "All 10/10 Mobile Termux checks verified (${detectedEncoders.joinToString(", ").ifEmpty { "libx264" }})."
+        } else {
+            "Verified $passedCount/10 checks. Action required: ${firstIssue.title} — ${firstIssue.detail}"
+        }
+
+        return TermuxEnvironmentStatus(
+            termuxInstalled = true,
+            termuxVersionName = snap.termuxVersionName,
+            termuxCompatible = true,
+            permissionDeclaredInApk = true,
+            permissionDefinedByTermux = true,
+            runCommandPermissionGranted = true,
+            permissionState = TermuxPermissionState.GRANTED,
+            userConsentGranted = true,
+            externalAppsEnabled = externalAppsOk,
+            externalAppsDetail = externalAppsDetail,
+            ffmpegAvailable = ffmpegOk,
+            ffmpegVersion = ffmpegVer,
+            ytdlpAvailable = ytdlpOk,
+            ytdlpVersion = ytdlpVer,
+            pythonAvailable = pythonOk,
+            pythonVersion = pythonVer,
+            directoriesVerified = dirsOk,
+            verifiedDirectories = dirMap,
+            storageReadWriteVerified = storageRwOk,
+            sharedStorageLinked = sharedStorageLinked,
+            communicationVerified = true,
+            commandExecutionVerified = commandExecutionVerified,
+            lastExecutionSummary = execSummary,
+            detectedEncoders = detectedEncoders,
+            checks = checks,
+            primaryErrorCode = firstIssue?.errorCode,
+            primaryRecoveryInstruction = firstIssue?.recoveryAction,
+            isVerifying = false,
+            lastCheckedAt = System.currentTimeMillis(),
+            diagnosticMessage = summary
+        )
+    }
+
+    private fun buildBlockedStatus(
+        snap: TermuxPermissionSnapshot,
+        userConsentGranted: Boolean
+    ): TermuxEnvironmentStatus {
+        val primaryCode: TermuxErrorCode
+        val primaryMsg: String
+        val primaryRecovery: String?
+
+        when {
+            !snap.permissionDeclaredInApk -> {
+                primaryCode = TermuxErrorCode.PERMISSION_NOT_DECLARED_IN_APK
+                primaryMsg = snap.summary
+                primaryRecovery = snap.recoveryAction
+            }
+            !snap.termuxInstalled -> {
+                primaryCode = TermuxErrorCode.TERMUX_NOT_INSTALLED
+                primaryMsg = snap.summary
+                primaryRecovery = snap.recoveryAction
+            }
+            !snap.isTermuxCompatible -> {
+                primaryCode = TermuxErrorCode.TERMUX_INCOMPATIBLE
+                primaryMsg = snap.summary
+                primaryRecovery = snap.recoveryAction
+            }
+            !snap.permissionGranted -> {
+                primaryCode = TermuxErrorCode.RUN_COMMAND_PERMISSION_MISSING
+                primaryMsg = snap.summary
+                primaryRecovery = snap.recoveryAction
+            }
+            else -> {
+                primaryCode = TermuxErrorCode.USER_CONSENT_REQUIRED
+                primaryMsg = "Explicit user consent is required before LoopCast can send commands to Termux."
+                primaryRecovery = "Toggle on 'Authorize Termux Command Execution' below, then tap Verify Now."
+            }
+        }
+
+        val checks = buildPendingVerificationChecks(snap, userConsentGranted, inProgress = false)
+        return TermuxEnvironmentStatus(
+            termuxInstalled = snap.termuxInstalled,
+            termuxVersionName = snap.termuxVersionName,
+            termuxCompatible = snap.isTermuxCompatible,
+            permissionDeclaredInApk = snap.permissionDeclaredInApk,
+            permissionDefinedByTermux = snap.permissionDefinedByTermux,
+            runCommandPermissionGranted = snap.permissionGranted,
+            permissionState = snap.state,
+            userConsentGranted = userConsentGranted,
+            externalAppsEnabled = false,
+            externalAppsDetail = "Blocked until Termux, permission, and consent checks pass",
+            communicationVerified = false,
+            commandExecutionVerified = false,
+            lastExecutionSummary = "Not executed — prerequisites incomplete",
+            checks = checks,
+            primaryErrorCode = primaryCode,
+            primaryRecoveryInstruction = primaryRecovery,
+            isVerifying = false,
+            lastCheckedAt = System.currentTimeMillis(),
+            diagnosticMessage = primaryMsg
+        )
+    }
+
+    private fun buildCommunicationFailedStatus(
+        snap: TermuxPermissionSnapshot,
+        userConsentGranted: Boolean,
+        probeRes: TermuxCommandOutput
+    ): TermuxEnvironmentStatus {
+        val isTimeout = probeRes.errorCode == TermuxErrorCode.COMMAND_TIMEOUT
+        val isExternalAppsLikely = isTimeout || probeRes.errorCode == TermuxErrorCode.EXTERNAL_APPS_DISABLED
+        val errDetail = probeRes.errorMessage ?: "Termux did not return a valid execution result."
+        val recovery = probeRes.recoveryAction
+            ?: "Open Termux, enable 'allow-external-apps = true' in ~/.termux/termux.properties, run 'termux-reload-settings', and retry."
+
+        val checks = listOf(
+            TermuxDiagnosticItem(
+                id = "termux_install",
+                title = "1. Termux Package Installed",
+                state = DiagnosticCheckState.VERIFIED,
+                detail = "com.termux ${snap.termuxVersionName ?: ""} (RunCommandService resolved)".trim()
+            ),
+            TermuxDiagnosticItem(
+                id = "run_command_perm",
+                title = "2. RUN_COMMAND Permission",
+                state = DiagnosticCheckState.VERIFIED,
+                detail = "Declared in APK & granted by Android"
+            ),
+            TermuxDiagnosticItem(
+                id = "external_apps",
+                title = "3. External Apps Configuration",
+                state = if (isExternalAppsLikely) DiagnosticCheckState.ACTION_REQUIRED else DiagnosticCheckState.FAILED,
+                detail = if (isExternalAppsLikely) {
+                    "Unverified — Termux did not accept external command (allow-external-apps may be disabled)"
+                } else {
+                    "Could not verify ~/.termux/termux.properties"
+                },
+                recoveryAction = "Run the external-apps configuration command inside Termux and execute 'termux-reload-settings'. LoopCast cannot modify Termux's private properties file directly.",
+                errorCode = TermuxErrorCode.EXTERNAL_APPS_DISABLED
+            ),
+            TermuxDiagnosticItem("ffmpeg", "4. FFmpeg Binary & Version", DiagnosticCheckState.FAILED, "Not verified (communication failed)", errorCode = probeRes.errorCode),
+            TermuxDiagnosticItem("python", "5. Python Binary & Version", DiagnosticCheckState.FAILED, "Not verified (communication failed)", errorCode = probeRes.errorCode),
+            TermuxDiagnosticItem("yt_dlp", "6. yt-dlp Binary & Version", DiagnosticCheckState.FAILED, "Not verified (communication failed)", errorCode = probeRes.errorCode),
+            TermuxDiagnosticItem("loopcast_dirs", "7. LoopCast Media Directories", DiagnosticCheckState.FAILED, "Not verified (communication failed)", errorCode = probeRes.errorCode),
+            TermuxDiagnosticItem("storage_rw", "8. Storage Read/Write Test", DiagnosticCheckState.FAILED, "Not verified (communication failed)", errorCode = probeRes.errorCode),
+            TermuxDiagnosticItem(
+                id = "termux_comm",
+                title = "9. Termux RUN_COMMAND Communication",
+                state = DiagnosticCheckState.FAILED,
+                detail = errDetail,
+                recoveryAction = recovery,
+                errorCode = probeRes.errorCode
+            ),
+            TermuxDiagnosticItem(
+                id = "cmd_exec",
+                title = "10. Live Command Execution Result",
+                state = DiagnosticCheckState.FAILED,
+                detail = "Probe failed (exit ${probeRes.exitCode})",
+                recoveryAction = recovery,
+                errorCode = probeRes.errorCode
+            )
+        )
+
+        return TermuxEnvironmentStatus(
+            termuxInstalled = true,
+            termuxVersionName = snap.termuxVersionName,
+            termuxCompatible = true,
+            permissionDeclaredInApk = true,
+            permissionDefinedByTermux = true,
+            runCommandPermissionGranted = true,
+            permissionState = TermuxPermissionState.GRANTED,
+            userConsentGranted = userConsentGranted,
+            externalAppsEnabled = false,
+            externalAppsDetail = errDetail,
+            communicationVerified = false,
+            commandExecutionVerified = false,
+            lastExecutionSummary = "Failed: $errDetail",
+            checks = checks,
+            primaryErrorCode = probeRes.errorCode,
+            primaryRecoveryInstruction = recovery,
+            isVerifying = false,
+            lastCheckedAt = System.currentTimeMillis(),
+            diagnosticMessage = errDetail
+        )
+    }
+
+    private fun buildPendingVerificationChecks(
+        snap: TermuxPermissionSnapshot,
+        userConsentGranted: Boolean,
+        inProgress: Boolean
+    ): List<TermuxDiagnosticItem> {
+        val termuxCheck = when {
+            !snap.termuxInstalled -> TermuxDiagnosticItem(
+                id = "termux_install",
+                title = "1. Termux Package Installed",
+                state = DiagnosticCheckState.FAILED,
+                detail = "com.termux not installed",
+                recoveryAction = snap.recoveryAction,
+                errorCode = TermuxErrorCode.TERMUX_NOT_INSTALLED
+            )
+            !snap.isTermuxCompatible -> TermuxDiagnosticItem(
+                id = "termux_install",
+                title = "1. Termux Package Installed",
+                state = DiagnosticCheckState.FAILED,
+                detail = "Incompatible Termux (${snap.termuxVersionName ?: "unknown"}) — RunCommandService unavailable",
+                recoveryAction = snap.recoveryAction,
+                errorCode = TermuxErrorCode.TERMUX_INCOMPATIBLE
+            )
+            else -> TermuxDiagnosticItem(
+                id = "termux_install",
+                title = "1. Termux Package Installed",
+                state = DiagnosticCheckState.VERIFIED,
+                detail = "com.termux ${snap.termuxVersionName ?: ""} detected".trim()
+            )
+        }
+
+        val permCheck = when (snap.state) {
+            TermuxPermissionState.NOT_DECLARED_IN_APK -> TermuxDiagnosticItem(
+                id = "run_command_perm",
+                title = "2. RUN_COMMAND Permission",
+                state = DiagnosticCheckState.FAILED,
+                detail = "Developer configuration error: not declared in installed APK",
+                recoveryAction = snap.recoveryAction,
+                errorCode = TermuxErrorCode.PERMISSION_NOT_DECLARED_IN_APK
+            )
+            TermuxPermissionState.GRANTED -> TermuxDiagnosticItem(
+                id = "run_command_perm",
+                title = "2. RUN_COMMAND Permission",
+                state = DiagnosticCheckState.VERIFIED,
+                detail = "Declared in APK & granted by Android"
+            )
+            TermuxPermissionState.TERMUX_NOT_INSTALLED,
+            TermuxPermissionState.TERMUX_INCOMPATIBLE -> TermuxDiagnosticItem(
+                id = "run_command_perm",
+                title = "2. RUN_COMMAND Permission",
+                state = DiagnosticCheckState.FAILED,
+                detail = "Waiting for compatible Termux installation",
+                recoveryAction = snap.recoveryAction,
+                errorCode = TermuxErrorCode.RUN_COMMAND_PERMISSION_MISSING
+            )
+            TermuxPermissionState.NOT_GRANTED_CAN_REQUEST,
+            TermuxPermissionState.DENIED_OPEN_SETTINGS -> TermuxDiagnosticItem(
+                id = "run_command_perm",
+                title = "2. RUN_COMMAND Permission",
+                state = DiagnosticCheckState.ACTION_REQUIRED,
+                detail = snap.summary,
+                recoveryAction = snap.recoveryAction,
+                errorCode = TermuxErrorCode.RUN_COMMAND_PERMISSION_MISSING
+            )
+        }
+
+        val downstreamState = when {
+            inProgress && snap.permissionGranted && snap.isTermuxCompatible && userConsentGranted ->
+                DiagnosticCheckState.IN_PROGRESS
+            !snap.termuxInstalled || !snap.isTermuxCompatible || !snap.permissionDeclaredInApk ->
+                DiagnosticCheckState.FAILED
+            else -> DiagnosticCheckState.ACTION_REQUIRED
+        }
+        val downstreamDetail = when {
+            downstreamState == DiagnosticCheckState.IN_PROGRESS -> "Verifying via real Termux RUN_COMMAND..."
+            !snap.permissionGranted -> "Requires RUN_COMMAND permission first"
+            !userConsentGranted -> "Requires explicit user consent to run Termux commands"
+            else -> "Waiting for Verify Now"
+        }
+
+        return listOf(
+            termuxCheck,
+            permCheck,
+            TermuxDiagnosticItem("external_apps", "3. External Apps Configuration", downstreamState, downstreamDetail),
+            TermuxDiagnosticItem("ffmpeg", "4. FFmpeg Binary & Version", downstreamState, downstreamDetail),
+            TermuxDiagnosticItem("python", "5. Python Binary & Version", downstreamState, downstreamDetail),
+            TermuxDiagnosticItem("yt_dlp", "6. yt-dlp Binary & Version", downstreamState, downstreamDetail),
+            TermuxDiagnosticItem("loopcast_dirs", "7. LoopCast Media Directories", downstreamState, downstreamDetail),
+            TermuxDiagnosticItem("storage_rw", "8. Storage Read/Write Test", downstreamState, downstreamDetail),
+            TermuxDiagnosticItem("termux_comm", "9. Termux RUN_COMMAND Communication", downstreamState, downstreamDetail),
+            TermuxDiagnosticItem("cmd_exec", "10. Live Command Execution Result", downstreamState, downstreamDetail)
+        )
+    }
+
+    /**
+     * Non-duplicating command to enable allow-external-apps = true in ~/.termux/termux.properties.
+     * Updates an existing active or commented line in-place instead of appending duplicates.
+     */
+    fun getExternalAppsFixCommand(): String = """
+        mkdir -p ~/.termux && touch ~/.termux/termux.properties
+        if grep -Eq '^[[:space:]]*allow-external-apps[[:space:]]*=' ~/.termux/termux.properties; then
+          sed -i -E 's/^[[:space:]]*allow-external-apps[[:space:]]*=.*/allow-external-apps = true/' ~/.termux/termux.properties
+        elif grep -Eq '^[[:space:]]*#[[:space:]]*allow-external-apps[[:space:]]*=' ~/.termux/termux.properties; then
+          sed -i -E 's/^[[:space:]]*#[[:space:]]*allow-external-apps[[:space:]]*=.*/allow-external-apps = true/' ~/.termux/termux.properties
+        else
+          echo "allow-external-apps = true" >> ~/.termux/termux.properties
+        fi
+        termux-reload-settings
+    """.trimIndent()
+
+    /**
+     * Complete idempotent bootstrap script for Termux (no duplicate termux.properties entries).
+     */
+    fun getBootstrapScript(): String = """
+        mkdir -p ~/.termux ~/loopcast/media ~/loopcast/downloads ~/loopcast/recordings ~/loopcast/converted
+        touch ~/.termux/termux.properties
+        if grep -Eq '^[[:space:]]*allow-external-apps[[:space:]]*=' ~/.termux/termux.properties; then
+          sed -i -E 's/^[[:space:]]*allow-external-apps[[:space:]]*=.*/allow-external-apps = true/' ~/.termux/termux.properties
+        elif grep -Eq '^[[:space:]]*#[[:space:]]*allow-external-apps[[:space:]]*=' ~/.termux/termux.properties; then
+          sed -i -E 's/^[[:space:]]*#[[:space:]]*allow-external-apps[[:space:]]*=.*/allow-external-apps = true/' ~/.termux/termux.properties
+        else
+          echo "allow-external-apps = true" >> ~/.termux/termux.properties
+        fi
+        pkg update -y && pkg install -y ffmpeg python
+        pip install -U yt-dlp
+        termux-setup-storage
+        termux-reload-settings
+    """.trimIndent()
+
+    companion object {
+        // Legacy constant aliases retained so no existing callers break
+        const val TERMUX_PACKAGE = TermuxConstants.TERMUX_PACKAGE_NAME
+        const val TERMUX_RUN_COMMAND_PERMISSION = TermuxConstants.PERMISSION_RUN_COMMAND
+        const val ACTION_RUN_COMMAND = TermuxConstants.ACTION_RUN_COMMAND
+        const val TERMUX_RUN_COMMAND_SERVICE = TermuxConstants.RUN_COMMAND_SERVICE_NAME
+        const val EXTRA_COMMAND_PATH = TermuxConstants.EXTRA_COMMAND_PATH
+        const val EXTRA_ARGUMENTS = TermuxConstants.EXTRA_ARGUMENTS
+        const val EXTRA_WORKDIR = TermuxConstants.EXTRA_WORKDIR
+        const val EXTRA_BACKGROUND = TermuxConstants.EXTRA_BACKGROUND
+        const val EXTRA_PENDING_INTENT = TermuxConstants.EXTRA_PENDING_INTENT
+        const val EXTRA_REQUEST_ID = TermuxConstants.EXTRA_REQUEST_ID
+        const val TERMUX_BIN = TermuxConstants.TERMUX_BIN
+        const val TERMUX_HOME = TermuxConstants.TERMUX_HOME
+
+        /**
+         * Strictly static, zero-user-interpolation diagnostic script executed inside Termux.
+         * - Echoes verification nonce ($1)
+         * - Inspects ONLY the boolean allow-external-apps directive (never outputs private Termux data)
+         * - Creates & verifies ~/loopcast/{media,downloads,recordings,converted}
+         * - Performs real write, read-back match, and cleanup probe in all 4 directories
+         * - Verifies exact executable presence for ffmpeg, python, and yt-dlp
+         */
+        internal val STATIC_ENV_PROBE_SCRIPT: String = """
+            NONCE="${'$'}1"
+            echo "NONCE=${'$'}NONCE"
+            PROP="${TermuxConstants.TERMUX_PROPERTIES_PATH}"
+            EXT_STATE="missing"
+            if [ -f "${'$'}PROP" ]; then
+              LAST_VAL=${'$'}(grep -E '^[[:space:]]*allow-external-apps[[:space:]]*=' "${'$'}PROP" 2>/dev/null | tail -n 1 | cut -d= -f2 | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
+              if [ "${'$'}LAST_VAL" = "true" ]; then
+                EXT_STATE="true"
+              elif [ -n "${'$'}LAST_VAL" ]; then
+                EXT_STATE="false"
+              fi
+            fi
+            echo "EXTERNAL_APPS=${'$'}EXT_STATE"
+            mkdir -p "${TermuxConstants.LOOPCAST_MEDIA_DIR}" "${TermuxConstants.LOOPCAST_DOWNLOADS_DIR}" "${TermuxConstants.LOOPCAST_RECORDINGS_DIR}" "${TermuxConstants.LOOPCAST_CONVERTED_DIR}" 2>/dev/null || true
+            [ -d "${TermuxConstants.LOOPCAST_MEDIA_DIR}" ] && echo "DIR_MEDIA=true" || echo "DIR_MEDIA=false"
+            [ -d "${TermuxConstants.LOOPCAST_DOWNLOADS_DIR}" ] && echo "DIR_DOWNLOADS=true" || echo "DIR_DOWNLOADS=false"
+            [ -d "${TermuxConstants.LOOPCAST_RECORDINGS_DIR}" ] && echo "DIR_RECORDINGS=true" || echo "DIR_RECORDINGS=false"
+            [ -d "${TermuxConstants.LOOPCAST_CONVERTED_DIR}" ] && echo "DIR_CONVERTED=true" || echo "DIR_CONVERTED=false"
+            RW_OK="true"
+            for D in "${TermuxConstants.LOOPCAST_MEDIA_DIR}" "${TermuxConstants.LOOPCAST_DOWNLOADS_DIR}" "${TermuxConstants.LOOPCAST_RECORDINGS_DIR}" "${TermuxConstants.LOOPCAST_CONVERTED_DIR}"; do
+              PROBE="${'$'}D/.loopcast_rw_${'$'}NONCE.tmp"
+              if printf '%s' "${'$'}NONCE" > "${'$'}PROBE" 2>/dev/null; then
+                READBACK=${'$'}(cat "${'$'}PROBE" 2>/dev/null || true)
+                rm -f "${'$'}PROBE" 2>/dev/null || true
+                if [ "${'$'}READBACK" != "${'$'}NONCE" ]; then
+                  RW_OK="false"
+                fi
+              else
+                RW_OK="false"
+              fi
+            done
+            echo "STORAGE_RW_OK=${'$'}RW_OK"
+            [ -d "${TermuxConstants.TERMUX_HOME}/storage" ] && echo "SHARED_STORAGE_LINKED=true" || echo "SHARED_STORAGE_LINKED=false"
+            [ -x "${TermuxConstants.FFMPEG_PATH}" ] && echo "FFMPEG_EXISTS=true" || echo "FFMPEG_EXISTS=false"
+            [ -x "${TermuxConstants.PYTHON_PATH}" ] && echo "PYTHON_EXISTS=true" || echo "PYTHON_EXISTS=false"
+            [ -x "${TermuxConstants.YT_DLP_PATH}" ] && echo "YTDLP_EXISTS=true" || echo "YTDLP_EXISTS=false"
+        """.trimIndent()
+
+        fun parseProbeOutput(stdout: String): Map<String, String> {
+            val map = mutableMapOf<String, String>()
+            stdout.lineSequence().forEach { line ->
+                val idx = line.indexOf('=')
+                if (idx > 0) {
+                    val key = line.substring(0, idx).trim()
+                    val value = line.substring(idx + 1).trim()
+                    if (key.isNotEmpty()) map[key] = value
+                }
+            }
+            return map
+        }
+
+        fun deliverResult(
+            requestId: String,
+            exitCode: Int,
+            stdout: String,
+            stderr: String,
+            errCode: Int,
+            errMsg: String
+        ) {
+            AndroidTermuxCommandTransport.deliverResult(
+                requestId = requestId,
+                exitCode = exitCode,
+                stdout = stdout,
+                stderr = stderr,
+                errCode = errCode,
+                errMsg = errMsg
             )
         }
     }

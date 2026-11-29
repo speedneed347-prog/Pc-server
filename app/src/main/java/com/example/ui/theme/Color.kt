@@ -17,6 +17,8 @@ val StudioEmerald = Color(0xFF00E676)
 val StudioEmeraldDim = Color(0xFF0B3A24)
 val SignalAmber = Color(0xFFFFB300)
 val SignalAmberDim = Color(0xFF423007)
+val StatusBlue = Color(0xFF2979FF)
+val StatusBlueDim = Color(0xFF0E2959)
 
 val StudioTextPrimary = Color(0xFFF1F5FA)
 val StudioTextSecondary = Color(0xFF9AA8BE)
