@@ -27,7 +27,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
-import org.json.JSONObject
 import java.io.File
 
 /**
@@ -320,60 +319,56 @@ class MobileTermuxEngine(
     }
 
     override suspend fun probeDownloadUrl(url: String): EngineResult<MediaProbeInfo> {
-        if (!InputValidator.isValidDownloadUrl(url)) {
+        val trimmedUrl = url.trim()
+        if (!InputValidator.isValidDownloadUrl(trimmedUrl)) {
             return EngineResult.Failure("Invalid URL. Only http:// and https:// URLs are permitted.")
         }
-        val output = termuxBridge.runExecutable(
-            executablePath = TermuxConstants.YT_DLP_PATH,
-            arguments = listOf("--dump-single-json", "--no-playlist", "--no-warnings", url),
-            workDir = TermuxConstants.LOOPCAST_DOWNLOADS_DIR,
-            timeoutMs = 20_000L,
-            label = "Probe Media URL",
-            description = "Inspect media formats via Termux yt-dlp"
+        val output = termuxBridge.probeYtDlpMetadata(
+            url = trimmedUrl,
+            timeoutMs = 35_000L
         )
-        if (!output.executed || output.exitCode != 0 || output.stdout.isBlank()) {
-            val err = output.errorMessage ?: output.stderr.ifBlank { "yt-dlp failed to probe URL (exit ${output.exitCode})." }
-            emitLog("MobileDownloader", "ERROR", err)
+        if (!output.executed || output.exitCode != 0) {
+            val rawTechError = buildString {
+                append("yt-dlp probe failed (executed=${output.executed}, exit=${output.exitCode}, code=${output.errorCode.name})")
+                if (!output.errorMessage.isNullOrBlank()) append(": ${output.errorMessage.take(300)}")
+                if (output.stderr.isNotBlank()) append(" | stderr: ${output.stderr.take(400)}")
+            }
+            emitLog("MobileDownloader", "ERROR", rawTechError)
+            val uiError = YtDlpMetadataParser.sanitizeErrorForUi(
+                rawError = output.stderr.ifBlank { output.errorMessage },
+                fallback = "Unable to extract video information from this URL."
+            )
             return EngineResult.Failure(
-                err,
-                output.recoveryAction ?: "Verify Termux yt-dlp installation and network access."
+                reason = uiError,
+                troubleshooting = output.recoveryAction
+                    ?: "Verify Termux yt-dlp installation (pip install -U yt-dlp) and network access."
             )
         }
-        return runCatching {
-            val json = JSONObject(output.stdout)
-            val formatsArr = json.optJSONArray("formats")
-            val formats = mutableListOf<MediaFormatOption>()
-            if (formatsArr != null) {
-                for (i in 0 until formatsArr.length()) {
-                    val f = formatsArr.getJSONObject(i)
-                    val vcodec = f.optString("vcodec", "none")
-                    val acodec = f.optString("acodec", "none")
-                    val isAudio = vcodec == "none" && acodec != "none"
-                    formats += MediaFormatOption(
-                        formatId = f.optString("format_id", ""),
-                        ext = f.optString("ext", "mp4"),
-                        resolution = f.optString("resolution", if (isAudio) "audio" else "unknown"),
-                        fps = f.optInt("fps").takeIf { it > 0 },
-                        vcodec = vcodec,
-                        acodec = acodec,
-                        filesizeBytes = f.optLong("filesize").takeIf { it > 0L },
-                        isAudioOnly = isAudio
-                    )
-                }
-            }
-            EngineResult.Success(
-                MediaProbeInfo(
-                    url = url,
-                    title = json.optString("title", "Untitled Media"),
-                    uploader = json.optString("uploader", "Unknown"),
-                    durationSeconds = json.optLong("duration", 0L),
-                    thumbnailUrl = json.optString("thumbnail").takeIf { it.isNotBlank() },
-                    extractor = json.optString("extractor", "yt-dlp"),
-                    formats = formats.takeLast(20).reversed()
-                )
+
+        return when (
+            val parsed = YtDlpMetadataParser.parse(
+                rawStdout = output.stdout,
+                requestUrl = trimmedUrl,
+                stdoutTruncated = output.stdoutTruncated,
+                stdoutOriginalLength = output.stdoutOriginalLength
             )
-        }.getOrElse {
-            EngineResult.Failure("Failed to parse yt-dlp metadata: ${it.message}")
+        ) {
+            is YtDlpParseResult.Success -> {
+                val info = parsed.probeInfo
+                emitLog(
+                    "MobileDownloader",
+                    "INFO",
+                    "Extracted metadata for '${info.title}' (${info.videoFormats.size} video, ${info.audioFormats.size} audio, ${info.subtitles.size} subs, ${info.automaticCaptions.size} auto-captions)."
+                )
+                EngineResult.Success(info)
+            }
+            is YtDlpParseResult.Failure -> {
+                emitLog("MobileDownloader", "ERROR", parsed.technicalDetails)
+                EngineResult.Failure(
+                    reason = parsed.userMessage,
+                    troubleshooting = parsed.troubleshooting
+                )
+            }
         }
     }
 

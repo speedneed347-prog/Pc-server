@@ -34,7 +34,8 @@ object TermuxSecurityPolicy {
         arguments: List<String>,
         workDir: String,
         userConsentGranted: Boolean,
-        isInternalDiagnosticScript: Boolean = false
+        isInternalDiagnosticScript: Boolean = false,
+        isInternalMetadataProbe: Boolean = false
     ): ValidationResult {
         if (!userConsentGranted) {
             return ValidationResult.Rejected(
@@ -49,6 +50,10 @@ object TermuxSecurityPolicy {
         if (isInternalDiagnosticScript) {
             if (executablePath != TermuxConstants.SH_PATH) {
                 return ValidationResult.Rejected("Internal diagnostic probe must use ${TermuxConstants.SH_PATH}.")
+            }
+        } else if (isInternalMetadataProbe) {
+            if (executablePath != TermuxConstants.PYTHON_PATH) {
+                return ValidationResult.Rejected("Internal metadata probe must use ${TermuxConstants.PYTHON_PATH}.")
             }
         } else if (executablePath !in ALLOWED_PUBLIC_EXECUTABLES) {
             return ValidationResult.Rejected(
@@ -84,15 +89,28 @@ object TermuxSecurityPolicy {
                 }
             }
             TermuxConstants.PYTHON_PATH -> {
-                // Only version check is permitted directly unless an approved LoopCast script path is provided
-                val isVersionCheck = arguments == listOf("--version")
-                val isApprovedScript = arguments.isNotEmpty() &&
-                    isSafeLoopCastFilePath(arguments.first()) &&
-                    arguments.first().startsWith("${TermuxConstants.LOOPCAST_ROOT_DIR}/")
-                if (!isVersionCheck && !isApprovedScript) {
-                    return ValidationResult.Rejected(
-                        "Direct Python execution is restricted to version checks and approved LoopCast scripts."
-                    )
+                if (isInternalMetadataProbe) {
+                    val validStaticProbe = arguments.size == 4 &&
+                        arguments[0] == "-c" &&
+                        arguments[1] == com.example.engine.TermuxBridge.STATIC_YTDLP_METADATA_PROBE_PY &&
+                        arguments[2] == TermuxConstants.YT_DLP_PATH &&
+                        InputValidator.isValidDownloadUrl(arguments[3])
+                    if (!validStaticProbe) {
+                        return ValidationResult.Rejected(
+                            "Blocked invalid metadata probe arguments. Only LoopCast's static yt-dlp extractor with a validated URL is permitted."
+                        )
+                    }
+                } else {
+                    // Only version check is permitted directly unless an approved LoopCast script path is provided
+                    val isVersionCheck = arguments == listOf("--version")
+                    val isApprovedScript = arguments.isNotEmpty() &&
+                        isSafeLoopCastFilePath(arguments.first()) &&
+                        arguments.first().startsWith("${TermuxConstants.LOOPCAST_ROOT_DIR}/")
+                    if (!isVersionCheck && !isApprovedScript) {
+                        return ValidationResult.Rejected(
+                            "Direct Python execution is restricted to version checks and approved LoopCast scripts."
+                        )
+                    }
                 }
             }
         }

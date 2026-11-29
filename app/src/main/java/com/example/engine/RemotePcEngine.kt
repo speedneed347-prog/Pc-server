@@ -472,15 +472,55 @@ class RemotePcEngine(
                                 vcodec = it.vcodec,
                                 acodec = it.acodec,
                                 filesizeBytes = it.filesize,
-                                isAudioOnly = it.audioOnly
+                                isAudioOnly = it.audioOnly,
+                                width = it.width,
+                                height = it.height,
+                                bitrateKbps = it.bitrateKbps,
+                                language = it.language,
+                                formatNote = it.formatNote,
+                                audioChannels = it.audioChannels,
+                                isVideoOnly = it.videoOnly ?: (it.vcodec != "none" && it.acodec == "none")
+                            )
+                        },
+                        videoId = body.videoId,
+                        description = body.description,
+                        channelName = body.channel?.takeIf { it.isNotBlank() } ?: body.uploader,
+                        subtitles = body.subtitles.map {
+                            com.example.model.SubtitleTrackInfo(
+                                languageCode = it.languageCode,
+                                name = it.name.ifBlank { it.languageCode },
+                                extensions = it.extensions,
+                                isAutomatic = false
+                            )
+                        },
+                        automaticCaptions = body.automaticCaptions.map {
+                            com.example.model.SubtitleTrackInfo(
+                                languageCode = it.languageCode,
+                                name = it.name.ifBlank { it.languageCode },
+                                extensions = it.extensions,
+                                isAutomatic = true
                             )
                         }
                     )
                 )
             } else {
-                EngineResult.Failure("PC yt-dlp probe failed (HTTP ${resp.code()}).")
+                val rawErr = runCatching { resp.errorBody()?.string() }.getOrNull()
+                emitLog("RemotePC", "ERROR", "PC yt-dlp probe HTTP ${resp.code()}: ${rawErr?.take(300).orEmpty()}")
+                val uiMsg = YtDlpMetadataParser.sanitizeErrorForUi(
+                    rawError = rawErr,
+                    fallback = "PC yt-dlp probe failed (HTTP ${resp.code()})."
+                )
+                EngineResult.Failure(uiMsg)
             }
-        }.getOrElse { EngineResult.Failure("PC probe error: ${it.message}") }
+        }.getOrElse { ex ->
+            emitLog("RemotePC", "ERROR", "PC probe exception: ${ex::class.java.simpleName}: ${ex.message}")
+            EngineResult.Failure(
+                YtDlpMetadataParser.sanitizeErrorForUi(
+                    rawError = ex.message,
+                    fallback = "Unable to extract video metadata from the PC Server."
+                )
+            )
+        }
     }
 
     override suspend fun startDownload(

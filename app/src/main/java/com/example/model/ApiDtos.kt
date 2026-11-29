@@ -111,26 +111,46 @@ data class DownloadProbeRequestDto(
 )
 
 @JsonClass(generateAdapter = true)
+data class SubtitleTrackDto(
+    @Json(name = "language_code") val languageCode: String,
+    @Json(name = "name") val name: String = "",
+    @Json(name = "extensions") val extensions: List<String> = emptyList(),
+    @Json(name = "is_automatic") val isAutomatic: Boolean = false
+)
+
+@JsonClass(generateAdapter = true)
 data class DownloadFormatDto(
     @Json(name = "format_id") val formatId: String,
     @Json(name = "ext") val ext: String,
     @Json(name = "resolution") val resolution: String,
-    @Json(name = "fps") val fps: Int?,
-    @Json(name = "vcodec") val vcodec: String,
-    @Json(name = "acodec") val acodec: String,
-    @Json(name = "filesize") val filesize: Long?,
-    @Json(name = "audio_only") val audioOnly: Boolean
+    @Json(name = "fps") val fps: Int? = null,
+    @Json(name = "vcodec") val vcodec: String = "none",
+    @Json(name = "acodec") val acodec: String = "none",
+    @Json(name = "filesize") val filesize: Long? = null,
+    @Json(name = "audio_only") val audioOnly: Boolean = false,
+    @Json(name = "width") val width: Int? = null,
+    @Json(name = "height") val height: Int? = null,
+    @Json(name = "bitrate_kbps") val bitrateKbps: Int? = null,
+    @Json(name = "language") val language: String? = null,
+    @Json(name = "format_note") val formatNote: String? = null,
+    @Json(name = "audio_channels") val audioChannels: Int? = null,
+    @Json(name = "video_only") val videoOnly: Boolean? = null
 )
 
 @JsonClass(generateAdapter = true)
 data class DownloadProbeResponseDto(
     @Json(name = "url") val url: String,
     @Json(name = "title") val title: String,
-    @Json(name = "uploader") val uploader: String,
-    @Json(name = "duration") val duration: Long,
-    @Json(name = "thumbnail") val thumbnail: String?,
-    @Json(name = "extractor") val extractor: String,
-    @Json(name = "formats") val formats: List<DownloadFormatDto>
+    @Json(name = "uploader") val uploader: String = "Unknown",
+    @Json(name = "duration") val duration: Long = 0L,
+    @Json(name = "thumbnail") val thumbnail: String? = null,
+    @Json(name = "extractor") val extractor: String = "yt-dlp",
+    @Json(name = "formats") val formats: List<DownloadFormatDto> = emptyList(),
+    @Json(name = "video_id") val videoId: String = "",
+    @Json(name = "description") val description: String = "",
+    @Json(name = "channel") val channel: String? = null,
+    @Json(name = "subtitles") val subtitles: List<SubtitleTrackDto> = emptyList(),
+    @Json(name = "automatic_captions") val automaticCaptions: List<SubtitleTrackDto> = emptyList()
 )
 
 @JsonClass(generateAdapter = true)

@@ -30,6 +30,14 @@ class TermuxResultReceiver : BroadcastReceiver() {
 
         val stdout = resultBundle.getString(TermuxConstants.EXTRA_PLUGIN_RESULT_BUNDLE_STDOUT).orEmpty()
         val stderr = resultBundle.getString(TermuxConstants.EXTRA_PLUGIN_RESULT_BUNDLE_STDERR).orEmpty()
+        val stdoutOriginalLength = readOptionalIntExtra(
+            resultBundle,
+            TermuxConstants.EXTRA_PLUGIN_RESULT_BUNDLE_STDOUT_ORIGINAL_LENGTH
+        )
+        val stderrOriginalLength = readOptionalIntExtra(
+            resultBundle,
+            TermuxConstants.EXTRA_PLUGIN_RESULT_BUNDLE_STDERR_ORIGINAL_LENGTH
+        )
         val exitCode = resultBundle.getInt(TermuxConstants.EXTRA_PLUGIN_RESULT_BUNDLE_EXIT_CODE, -1)
         val hasErrKey = resultBundle.containsKey(TermuxConstants.EXTRA_PLUGIN_RESULT_BUNDLE_ERR)
         val errCode = if (hasErrKey) {
@@ -48,7 +56,9 @@ class TermuxResultReceiver : BroadcastReceiver() {
             stdout = stdout,
             stderr = stderr,
             errCode = errCode,
-            errMsg = errMsg
+            errMsg = errMsg,
+            stdoutOriginalLength = stdoutOriginalLength,
+            stderrOriginalLength = stderrOriginalLength
         )
     }
 
@@ -59,6 +69,25 @@ class TermuxResultReceiver : BroadcastReceiver() {
          */
         fun isInternalSuccess(errCode: Int, errMsg: String): Boolean {
             return errCode == Activity.RESULT_OK || (errCode == 0 && errMsg.isBlank())
+        }
+
+        /**
+         * Termux ResultSender stores *_original_length as a String in official termux-shared builds,
+         * while some forks/tests may store an Int or Long. Parse both safely.
+         */
+        @Suppress("DEPRECATION")
+        internal fun readOptionalIntExtra(bundle: android.os.Bundle, key: String): Int? {
+            if (!bundle.containsKey(key)) return null
+            return parseOptionalInt(bundle.get(key))
+        }
+
+        internal fun parseOptionalInt(raw: Any?): Int? {
+            return when (raw) {
+                is Int -> raw
+                is Long -> raw.coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong()).toInt()
+                is String -> raw.trim().toIntOrNull()
+                else -> null
+            }
         }
     }
 }

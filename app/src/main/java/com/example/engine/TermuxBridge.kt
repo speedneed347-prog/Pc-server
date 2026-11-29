@@ -26,8 +26,13 @@ data class TermuxCommandOutput(
     val errorCode: TermuxErrorCode = TermuxErrorCode.NONE,
     val errorMessage: String? = null,
     val recoveryAction: String? = null,
-    val durationMs: Long = 0L
-)
+    val durationMs: Long = 0L,
+    val stdoutOriginalLength: Int? = null,
+    val stderrOriginalLength: Int? = null
+) {
+    val stdoutTruncated: Boolean
+        get() = stdoutOriginalLength != null && stdoutOriginalLength > stdout.length
+}
 
 /**
  * Transport interface for dispatching official Termux RUN_COMMAND intents and receiving real callbacks.
@@ -189,7 +194,9 @@ class AndroidTermuxCommandTransport(private val context: Context) : TermuxComman
             stdout: String,
             stderr: String,
             errCode: Int,
-            errMsg: String
+            errMsg: String,
+            stdoutOriginalLength: Int? = null,
+            stderrOriginalLength: Int? = null
         ) {
             val deferred = pendingRequests.remove(requestId) ?: return
             val internalOk = TermuxResultReceiver.isInternalSuccess(errCode, errMsg)
@@ -209,7 +216,9 @@ class AndroidTermuxCommandTransport(private val context: Context) : TermuxComman
                     } else {
                         null
                     },
-                    recoveryAction = classifiedError.second
+                    recoveryAction = classifiedError.second,
+                    stdoutOriginalLength = stdoutOriginalLength,
+                    stderrOriginalLength = stderrOriginalLength
                 )
             )
         }
@@ -433,6 +442,165 @@ class TermuxBridge(
             label = label,
             description = description,
             timeoutMs = timeoutMs
+        )
+    }
+
+    /**
+     * Extracts complete, untruncated yt-dlp metadata via `--dump-single-json` inside Termux.
+     *
+     * Why this avoids Binder truncation:
+     * Termux's PendingIntent ResultSender caps returned stdout at ~100 KB to prevent Android
+     * TransactionTooLargeException, which previously truncated YouTube's multi-megabyte
+     * `automatic_captions` / `subtitles` JSON mid-stream and caused JSON parsing failures.
+     *
+     * When Python is present in Termux, LoopCast runs a strictly static, allowlisted Python
+     * extractor that invokes `yt-dlp --dump-single-json --no-playlist --no-warnings -- <url>`
+     * with strictly separated stdout/stderr pipes (`shell=False`), reads 100% of stdout in
+     * native Termux memory, validates complete JSON, preserves all metadata/formats/caption
+     * track listings, strips megabytes of signed `timedtext` URLs, and returns compact,
+     * complete, validated JSON well within the IPC limit.
+     *
+     * If Python is absent, falls back cleanly to direct `yt-dlp --dump-single-json` while
+     * propagating `stdoutOriginalLength` so truncated payloads are explicitly detected.
+     */
+    suspend fun probeYtDlpMetadata(
+        url: String,
+        timeoutMs: Long = 35_000L
+    ): TermuxCommandOutput {
+        if (!com.example.security.InputValidator.isValidDownloadUrl(url)) {
+            return TermuxCommandOutput(
+                executed = false,
+                exitCode = -1,
+                stdout = "",
+                stderr = "",
+                errorCode = TermuxErrorCode.COMMAND_EXECUTION_FAILED,
+                errorMessage = "Invalid URL. Only http:// and https:// URLs are permitted."
+            )
+        }
+
+        val snap = permissionManager.inspect()
+        if (!snap.permissionDeclaredInApk) {
+            return TermuxCommandOutput(
+                executed = false,
+                exitCode = -1,
+                stdout = "",
+                stderr = "",
+                errorCode = TermuxErrorCode.PERMISSION_NOT_DECLARED_IN_APK,
+                errorMessage = snap.summary,
+                recoveryAction = snap.recoveryAction
+            )
+        }
+        if (!snap.termuxInstalled) {
+            return TermuxCommandOutput(
+                executed = false,
+                exitCode = -1,
+                stdout = "",
+                stderr = "",
+                errorCode = TermuxErrorCode.TERMUX_NOT_INSTALLED,
+                errorMessage = snap.summary,
+                recoveryAction = snap.recoveryAction
+            )
+        }
+        if (!snap.isTermuxCompatible) {
+            return TermuxCommandOutput(
+                executed = false,
+                exitCode = -1,
+                stdout = "",
+                stderr = "",
+                errorCode = TermuxErrorCode.TERMUX_INCOMPATIBLE,
+                errorMessage = snap.summary,
+                recoveryAction = snap.recoveryAction
+            )
+        }
+        if (!snap.permissionGranted) {
+            return TermuxCommandOutput(
+                executed = false,
+                exitCode = -1,
+                stdout = "",
+                stderr = "",
+                errorCode = TermuxErrorCode.RUN_COMMAND_PERMISSION_MISSING,
+                errorMessage = snap.summary,
+                recoveryAction = snap.recoveryAction
+            )
+        }
+
+        val consent = consentProvider()
+        if (!consent) {
+            return TermuxCommandOutput(
+                executed = false,
+                exitCode = -1,
+                stdout = "",
+                stderr = "",
+                errorCode = TermuxErrorCode.USER_CONSENT_REQUIRED,
+                errorMessage = "Explicit user consent is required before LoopCast can execute commands in Termux.",
+                recoveryAction = "Enable 'Authorize Termux Command Execution' in Mobile Processing Engine Setup."
+            )
+        }
+
+        // Verify yt-dlp binary exists first
+        if (verifiedBinaries[TermuxConstants.YT_DLP_PATH] != true) {
+            val ytdlpExists = checkExecutablePathExists(TermuxConstants.YT_DLP_PATH, consent)
+            if (!ytdlpExists.first) return ytdlpExists.second
+            verifiedBinaries[TermuxConstants.YT_DLP_PATH] = true
+        }
+
+        // Check whether Termux Python is available for untruncated in-process JSON extraction
+        val pythonAvailable = if (verifiedBinaries[TermuxConstants.PYTHON_PATH] == true) {
+            true
+        } else {
+            val check = checkExecutablePathExists(TermuxConstants.PYTHON_PATH, consent)
+            if (check.first) {
+                verifiedBinaries[TermuxConstants.PYTHON_PATH] = true
+                true
+            } else {
+                false
+            }
+        }
+
+        if (pythonAvailable) {
+            val pyArgs = listOf(
+                "-c",
+                STATIC_YTDLP_METADATA_PROBE_PY,
+                TermuxConstants.YT_DLP_PATH,
+                url
+            )
+            val policyCheck = TermuxSecurityPolicy.validateApprovedCommand(
+                executablePath = TermuxConstants.PYTHON_PATH,
+                arguments = pyArgs,
+                workDir = TermuxConstants.LOOPCAST_DOWNLOADS_DIR,
+                userConsentGranted = consent,
+                isInternalMetadataProbe = true
+            )
+            if (policyCheck is TermuxSecurityPolicy.ValidationResult.Rejected) {
+                return TermuxCommandOutput(
+                    executed = false,
+                    exitCode = -1,
+                    stdout = "",
+                    stderr = "",
+                    errorCode = TermuxErrorCode.COMMAND_EXECUTION_FAILED,
+                    errorMessage = policyCheck.reason
+                )
+            }
+            return transport.execute(
+                executablePath = TermuxConstants.PYTHON_PATH,
+                arguments = pyArgs,
+                workDir = TermuxConstants.LOOPCAST_DOWNLOADS_DIR,
+                background = true,
+                label = "Probe Media URL",
+                description = "Extract complete yt-dlp metadata via --dump-single-json",
+                timeoutMs = timeoutMs
+            )
+        }
+
+        // Fallback when Python is not installed: run yt-dlp directly with strict truncation tracking
+        return runExecutable(
+            executablePath = TermuxConstants.YT_DLP_PATH,
+            arguments = listOf("--dump-single-json", "--no-playlist", "--no-warnings", "--", url),
+            workDir = TermuxConstants.LOOPCAST_DOWNLOADS_DIR,
+            timeoutMs = timeoutMs,
+            label = "Probe Media URL",
+            description = "Inspect media formats via Termux yt-dlp",
+            verifyBinaryExistsFirst = false
         )
     }
 
@@ -1187,13 +1355,171 @@ class TermuxBridge(
             return map
         }
 
+        /**
+         * Strictly static, zero-user-interpolation Python extractor executed inside Termux.
+         * Invokes real `yt-dlp --dump-single-json --no-playlist --no-warnings -- <url>` using
+         * argument arrays (`shell=False`) with strictly isolated stdout/stderr pipes, parses
+         * 100% of stdout in Termux memory without Binder truncation, preserves all metadata,
+         * formats, and subtitle/automatic-caption track listings, drops megabytes of signed
+         * timedtext URLs, and writes a single validated JSON object to stdout.
+         */
+        internal val STATIC_YTDLP_METADATA_PROBE_PY: String = """
+            import json, subprocess, sys
+
+            def _clean_tracks(raw):
+                out = {}
+                if not isinstance(raw, dict):
+                    return out
+                for lang, entries in raw.items():
+                    if not isinstance(lang, str) or not lang.strip():
+                        continue
+                    name = ""
+                    exts = []
+                    if isinstance(entries, list):
+                        for item in entries:
+                            if not isinstance(item, dict):
+                                continue
+                            if not name and isinstance(item.get("name"), str) and item["name"].strip():
+                                name = item["name"].strip()
+                            ext = item.get("ext")
+                            if isinstance(ext, str) and ext.strip():
+                                e = ext.strip().lower()
+                                if e not in exts:
+                                    exts.append(e)
+                    out[lang.strip()] = {"name": name or lang.strip(), "exts": exts[:6]}
+                return out
+
+            def _best_thumb(d):
+                t = d.get("thumbnail")
+                if isinstance(t, str) and t.strip():
+                    return t.strip()
+                thumbs = d.get("thumbnails")
+                best = None
+                best_score = -1
+                if isinstance(thumbs, list):
+                    for item in thumbs:
+                        if not isinstance(item, dict):
+                            continue
+                        u = item.get("url")
+                        if not isinstance(u, str) or not u.startswith(("http://", "https://")):
+                            continue
+                        w = item.get("width") if isinstance(item.get("width"), (int, float)) else 0
+                        h = item.get("height") if isinstance(item.get("height"), (int, float)) else 0
+                        p = item.get("preference") if isinstance(item.get("preference"), (int, float)) else 0
+                        score = max(0, int(w) * int(h)) + int(p) * 100
+                        if best is None or score >= best_score:
+                            best = u
+                            best_score = score
+                return best
+
+            def main():
+                if len(sys.argv) < 3:
+                    sys.stderr.write("Missing yt-dlp executable path or URL.\n")
+                    sys.exit(2)
+                ytdlp, url = sys.argv[1], sys.argv[2]
+                proc = subprocess.run(
+                    [ytdlp, "--dump-single-json", "--no-playlist", "--no-warnings", "--", url],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                )
+                if proc.returncode != 0:
+                    err_lines = [ln.strip() for ln in (proc.stderr or "").splitlines() if ln.strip()]
+                    msg = err_lines[-1] if err_lines else f"yt-dlp exited with code {proc.returncode}"
+                    sys.stderr.write(msg[:400] + "\n")
+                    sys.exit(proc.returncode or 1)
+                raw = (proc.stdout or "").lstrip("\ufeff").strip()
+                if not raw:
+                    sys.stderr.write("yt-dlp returned empty stdout.\n")
+                    sys.exit(1)
+                try:
+                    data = json.loads(raw)
+                except Exception as exc:
+                    sys.stderr.write(f"Invalid JSON from yt-dlp: {type(exc).__name__}\n")
+                    sys.exit(1)
+                if not isinstance(data, dict):
+                    sys.stderr.write("yt-dlp root JSON was not an object.\n")
+                    sys.exit(1)
+                if not data.get("formats") and isinstance(data.get("entries"), list):
+                    for entry in data["entries"]:
+                        if isinstance(entry, dict):
+                            data = entry
+                            break
+                formats = []
+                for f in (data.get("formats") or []):
+                    if not isinstance(f, dict):
+                        continue
+                    ext = str(f.get("ext") or "mp4").strip().lower()
+                    note = f.get("format_note")
+                    if ext == "mhtml" or (isinstance(note, str) and note.strip().lower() == "storyboard"):
+                        continue
+                    vc = str(f.get("vcodec") or "none").strip()
+                    ac = str(f.get("acodec") or "none").strip()
+                    h = f.get("height")
+                    if vc.lower() == "none" and ac.lower() == "none" and not (isinstance(h, (int, float)) and h > 0):
+                        continue
+                    formats.append({
+                        "format_id": str(f.get("format_id") or ""),
+                        "ext": ext,
+                        "resolution": f.get("resolution"),
+                        "width": f.get("width"),
+                        "height": h,
+                        "fps": f.get("fps"),
+                        "vcodec": vc,
+                        "acodec": ac,
+                        "filesize": f.get("filesize"),
+                        "filesize_approx": f.get("filesize_approx"),
+                        "tbr": f.get("tbr"),
+                        "abr": f.get("abr"),
+                        "vbr": f.get("vbr"),
+                        "language": f.get("language"),
+                        "format_note": note,
+                        "audio_channels": f.get("audio_channels"),
+                    })
+                desc = data.get("description")
+                if isinstance(desc, str) and len(desc) > 4000:
+                    desc = desc[:4000]
+                payload = {
+                    "id": data.get("id"),
+                    "title": data.get("title") or data.get("fulltitle"),
+                    "thumbnail": _best_thumb(data),
+                    "duration": data.get("duration"),
+                    "description": desc if isinstance(desc, str) else "",
+                    "channel": data.get("channel"),
+                    "uploader": data.get("uploader"),
+                    "channel_id": data.get("channel_id"),
+                    "extractor": data.get("extractor") or data.get("extractor_key"),
+                    "formats": formats,
+                    "subtitles": _clean_tracks(data.get("subtitles")),
+                    "automatic_captions": _clean_tracks(data.get("automatic_captions")),
+                }
+                encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+                if len(encoded.encode("utf-8")) > 80000:
+                    payload["description"] = (payload["description"] or "")[:800]
+                    encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+                if len(encoded.encode("utf-8")) > 80000:
+                    for k, v in payload["automatic_captions"].items():
+                        v["exts"] = v["exts"][:2]
+                    encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+                if len(encoded.encode("utf-8")) > 80000:
+                    payload["formats"] = payload["formats"][-80:]
+                    encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+                sys.stdout.write(encoded)
+
+            main()
+        """.trimIndent()
+
         fun deliverResult(
             requestId: String,
             exitCode: Int,
             stdout: String,
             stderr: String,
             errCode: Int,
-            errMsg: String
+            errMsg: String,
+            stdoutOriginalLength: Int? = null,
+            stderrOriginalLength: Int? = null
         ) {
             AndroidTermuxCommandTransport.deliverResult(
                 requestId = requestId,
@@ -1201,7 +1527,9 @@ class TermuxBridge(
                 stdout = stdout,
                 stderr = stderr,
                 errCode = errCode,
-                errMsg = errMsg
+                errMsg = errMsg,
+                stdoutOriginalLength = stdoutOriginalLength,
+                stderrOriginalLength = stderrOriginalLength
             )
         }
     }

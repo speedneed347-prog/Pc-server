@@ -299,6 +299,13 @@ data class PcServerStatus(
     val lastError: String? = null
 )
 
+data class SubtitleTrackInfo(
+    val languageCode: String,
+    val name: String,
+    val extensions: List<String> = emptyList(),
+    val isAutomatic: Boolean = false
+)
+
 data class MediaFormatOption(
     val formatId: String,
     val ext: String,
@@ -307,8 +314,31 @@ data class MediaFormatOption(
     val vcodec: String,
     val acodec: String,
     val filesizeBytes: Long?,
-    val isAudioOnly: Boolean
-)
+    val isAudioOnly: Boolean,
+    val width: Int? = null,
+    val height: Int? = null,
+    val bitrateKbps: Int? = null,
+    val language: String? = null,
+    val formatNote: String? = null,
+    val audioChannels: Int? = null,
+    val isVideoOnly: Boolean = vcodec != "none" && acodec == "none"
+) {
+    val displayResolutionLabel: String
+        get() = when {
+            isAudioOnly -> {
+                val lang = language?.takeIf { it.isNotBlank() }?.uppercase()
+                val note = formatNote?.takeIf { it.isNotBlank() && !it.equals("Default", ignoreCase = true) }
+                val rate = bitrateKbps?.takeIf { it > 0 }?.let { "${it}kbps" }
+                listOfNotNull("Audio", lang, note, rate).joinToString(" • ")
+            }
+            height != null && height > 0 -> {
+                val fpsSuffix = if (fps != null && fps > 30) "${fps}fps" else ""
+                "${height}p${if (fpsSuffix.isNotEmpty()) " $fpsSuffix" else ""}"
+            }
+            resolution.isNotBlank() && !resolution.equals("unknown", ignoreCase = true) -> resolution
+            else -> "Video"
+        }
+}
 
 data class MediaProbeInfo(
     val url: String,
@@ -317,8 +347,30 @@ data class MediaProbeInfo(
     val durationSeconds: Long,
     val thumbnailUrl: String?,
     val extractor: String,
-    val formats: List<MediaFormatOption>
-)
+    val formats: List<MediaFormatOption>,
+    val videoId: String = "",
+    val description: String = "",
+    val channelName: String = uploader,
+    val subtitles: List<SubtitleTrackInfo> = emptyList(),
+    val automaticCaptions: List<SubtitleTrackInfo> = emptyList()
+) {
+    val videoFormats: List<MediaFormatOption>
+        get() = formats.filter { !it.isAudioOnly }
+
+    val audioFormats: List<MediaFormatOption>
+        get() = formats.filter { it.isAudioOnly }
+
+    val availableResolutions: List<String>
+        get() = videoFormats
+            .mapNotNull { fmt ->
+                when {
+                    fmt.height != null && fmt.height > 0 -> "${fmt.height}p"
+                    fmt.resolution.isNotBlank() && !fmt.resolution.equals("unknown", ignoreCase = true) -> fmt.resolution
+                    else -> null
+                }
+            }
+            .distinct()
+}
 
 data class TransferJobState(
     val transferId: String,

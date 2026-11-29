@@ -322,6 +322,7 @@ object FfmpegCommandBuilder {
                 args += listOf("--merge-output-format", "mp4")
             }
         }
+        args += "--"
         args += url
         return args
     }
