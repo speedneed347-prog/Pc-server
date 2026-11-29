@@ -1,0 +1,1353 @@
+LOOPCAST STUDIO
+
+ULTIMATE MASTER PROMPT
+
+Advanced Dual-Mode Live Streaming, Video Looping, Audio Mixing, Remote PC Processing & Downloader Platform
+
+---
+
+PART 1 — PROJECT VISION
+
+Act as a senior Android developer, desktop software engineer, multimedia processing engineer, FFmpeg specialist, networking engineer, and UI/UX architect.
+
+Your task is to design and develop a complete, production-oriented software platform named LoopCast Studio.
+
+LoopCast Studio is an advanced live streaming and media processing platform that operates in two independent modes:
+
+MODE A — MOBILE ONLY
+
+- All processing takes place on the Android smartphone.
+- Termux acts as the local processing environment.
+- FFmpeg performs video and audio processing.
+- yt-dlp handles supported video downloads.
+- The smartphone handles streaming directly.
+
+MODE B — MOBILE + PC
+
+- The Android smartphone becomes the remote controller and media source.
+- The computer becomes the primary processing and streaming server.
+- The computer runs its own compatible processing environment.
+- FFmpeg and yt-dlp execute on the computer.
+- The smartphone controls all important operations remotely over the local Wi-Fi network.
+
+The application must work completely in Mobile Only Mode, even when no computer is available.
+
+When a computer becomes available, users can connect it and switch to Remote PC Processing Mode.
+
+Both modes must be integrated into one unified Android application.
+
+Primary Objective
+
+Build an actual working software platform, not a UI prototype, static mockup, or demonstration.
+
+All major controls must execute real operations.
+
+Never replace real functionality with fake progress bars, simulated server responses, placeholder buttons, or mock streaming statistics.
+
+---
+
+PART 2 — PLATFORM ARCHITECTURE
+
+2.1 Android Application
+
+Develop the primary Android application using:
+
+- Kotlin
+- Jetpack Compose
+- Material 3
+- MVVM architecture
+- Kotlin Coroutines
+- StateFlow
+- Room Database
+- Android Foreground Services
+- WorkManager for appropriate deferred tasks
+- Android Storage Access Framework
+- Android Media APIs
+
+The Android application will be the unified control interface for both operating modes.
+
+2.2 Mobile Processing Engine
+
+Use:
+
+- Termux
+- FFmpeg
+- yt-dlp
+- Python
+- Bash
+- Required FFmpeg codecs and libraries
+
+Integrate Android with Termux using the supported Termux RUN_COMMAND interface, required package installation, compatible permissions, and explicit user authorization.
+
+The setup process must verify the Termux installation and configuration.
+
+Do not assume Android applications can execute arbitrary Termux commands without the required integration permissions.
+
+2.3 PC Processing Engine
+
+Create a separate PC Server application.
+
+Support:
+
+- Windows 10 and Windows 11.
+- Linux.
+- macOS where compatible.
+
+Use the appropriate native processing environment for each OS.
+
+Recommended architecture:
+
+- Python backend.
+- FastAPI or an equivalent local API framework.
+- WebSocket for real-time communication.
+- FFmpeg processing.
+- yt-dlp download engine.
+- Local file management.
+- Persistent task manager.
+- Hardware encoder detection.
+
+Do not attempt to install Android Termux on Windows or other desktop operating systems.
+
+The PC Server must be a real executable application or installable service with its own setup instructions.
+
+2.4 Unified Architecture
+
+Create three main components:
+
+1. LoopCast Android Controller.
+2. LoopCast Mobile Processing Engine.
+3. LoopCast PC Processing Server.
+
+Both processing engines must follow a shared command and task interface.
+
+The Android application must route tasks to the selected processing engine.
+
+All processing status must come from actual engine responses.
+
+---
+
+PART 3 — APPLICATION STARTUP AND MODE SELECTION
+
+When the application starts for the first time, show a professional setup wizard.
+
+Screen 1: Welcome
+
+Display:
+
+LoopCast Studio
+
+Professional Streaming & Media Processing Platform.
+
+Screen 2: Select Operating Mode
+
+Provide two choices:
+
+Option A: Mobile Only Mode
+
+Description:
+Use your Android device as the complete streaming and downloading workstation.
+
+Option B: Mobile + PC Mode
+
+Description:
+Connect your computer and use its CPU/GPU for media processing while controlling everything from your smartphone.
+
+Screen 3: Engine Setup
+
+For Mobile Only Mode:
+
+- Detect Termux.
+- Check permissions.
+- Verify FFmpeg.
+- Verify yt-dlp.
+- Configure Python.
+- Test local engine communication.
+
+For Mobile + PC Mode:
+
+- Discover PC server.
+- Pair devices.
+- Verify authentication.
+- Test communication.
+- Check PC processing capabilities.
+
+Screen 4: Configuration Complete
+
+Show actual setup results.
+
+Do not display success unless the required checks have passed.
+
+Allow users to access Settings and switch modes later.
+
+---
+
+PART 4 — MOBILE ONLY MODE
+
+This mode must operate without any PC.
+
+4.1 Local Processing
+
+All processing happens on the Android device.
+
+The mobile engine must handle:
+
+- Video loading.
+- Video decoding.
+- Video encoding.
+- Video looping.
+- Playlist playback.
+- Audio mixing.
+- RTMP streaming.
+- Recording.
+- Video conversion.
+- Supported website downloading.
+
+Use FFmpeg through Termux for media operations.
+
+Detect the actual processing capabilities of the device.
+
+Support hardware acceleration only when the installed Android/FFmpeg environment supports it.
+
+Provide CPU encoding as a fallback.
+
+4.2 Mobile Storage
+
+Allow users to:
+
+- Select local videos.
+- Browse folders.
+- Select multiple files.
+- Create playlists.
+- Select output folders.
+- View file details.
+- Manage completed downloads.
+
+Use appropriate Android storage permissions and the Storage Access Framework.
+
+Do not assume Termux can access all Android folders without configuration.
+
+4.3 Mobile Background Operation
+
+Streaming should continue when the user minimizes the application or locks the screen, subject to Android system restrictions.
+
+Implement:
+
+- Foreground service.
+- Persistent notification.
+- Wake lock where necessary.
+- Battery optimization guidance.
+- Microphone permission handling.
+- Task state persistence.
+- Graceful process shutdown.
+
+Never promise uninterrupted operation if Android or the device manufacturer terminates the process.
+
+---
+
+PART 5 — MOBILE + PC MODE
+
+This is a core feature of LoopCast Studio.
+
+The computer will perform the actual heavy processing.
+
+The smartphone will control the entire workflow.
+
+5.1 PC Server Setup
+
+Create a PC Server installation system.
+
+The PC user must be able to:
+
+1. Install the server.
+2. Install or verify FFmpeg.
+3. Install or verify yt-dlp.
+4. Install the required runtime.
+5. Start the server.
+6. Generate a secure pairing credential.
+7. View the server's IP address.
+8. See the server connection status.
+
+Create a PC Server Dashboard showing:
+
+- Server status.
+- Server IP.
+- Port.
+- Pairing status.
+- CPU information.
+- GPU information.
+- RAM information.
+- Storage.
+- Active jobs.
+- FFmpeg version.
+- yt-dlp version.
+- Logs.
+
+Provide Start Server, Stop Server, Restart Server, and View Logs controls.
+
+5.2 Mobile-to-PC Connection
+
+Implement local Wi-Fi networking.
+
+Both devices should normally be connected to the same Wi-Fi network.
+
+Support:
+
+- Automatic PC discovery.
+- QR code pairing.
+- Manual IP address connection.
+- Manual port configuration.
+- Secure authentication.
+- Connection health monitoring.
+- Reconnection.
+
+Use authenticated API requests and WebSocket communication.
+
+Use TLS where practical.
+
+Do not allow unauthenticated users to control the PC server.
+
+Never expose the server to public networks by default.
+
+5.3 Remote Control
+
+From the smartphone, allow users to:
+
+- Start streaming.
+- Stop streaming.
+- Restart streaming.
+- Select PC video files.
+- Send videos from mobile.
+- Create playlists.
+- Edit playlists.
+- Change loop settings.
+- Control video audio.
+- Control microphone audio.
+- Change resolution.
+- Change bitrate.
+- Start recording.
+- Stop recording.
+- Start downloads.
+- Stop downloads.
+- View task progress.
+- Monitor server resources.
+- Manage processing tasks.
+
+The PC must execute the actual commands.
+
+The mobile interface must receive live task updates.
+
+5.4 PC Independence
+
+Once a streaming task has started successfully on the PC:
+
+- The PC should continue processing independently.
+- Closing the mobile application must not automatically terminate the PC task.
+- Disconnecting Wi-Fi must not automatically terminate the PC task.
+- Reconnecting the phone must restore the actual task status.
+- The PC should preserve its task information.
+
+Provide an explicit remote Stop command.
+
+5.5 PC Hardware Acceleration
+
+Detect:
+
+- NVIDIA GPU and NVENC.
+- Intel Quick Sync.
+- AMD AMF.
+- Other supported FFmpeg hardware acceleration methods.
+
+Select the best compatible encoding method.
+
+Allow manual selection:
+
+- Automatic.
+- Hardware Encoding.
+- Software Encoding.
+
+Provide proper fallback handling.
+
+Never claim GPU encoding is active unless FFmpeg confirms that the selected encoder is actually being used.
+
+---
+
+PART 6 — MOBILE VIDEO TO PC TRANSFER
+
+A user may have videos stored on the smartphone while the processing engine is running on the computer.
+
+This must be handled properly.
+
+6.1 Transfer Methods
+
+Implement three methods.
+
+Method A: Upload to PC
+
+The smartphone selects a video and transfers it to the PC.
+
+The PC saves it in the configured media folder.
+
+After transfer, the PC processes the video locally.
+
+This should be the recommended default method for reliable continuous streaming.
+
+Method B: Direct LAN Media Access
+
+Allow the PC to read media from the phone through an authenticated local network media endpoint.
+
+Do not require a permanent file copy.
+
+Use suitable HTTP streaming and byte-range support where practical.
+
+The PC must be able to seek and read the media correctly.
+
+Method C: Hybrid Mode
+
+Allow the application to choose between upload and direct network access.
+
+For large or long-running streaming sessions, prefer uploading the file to PC storage.
+
+6.2 Transfer Features
+
+Implement:
+
+- Single file transfer.
+- Multiple file transfer.
+- Large video transfer.
+- Transfer queue.
+- Transfer progress.
+- Transfer speed.
+- Remaining time.
+- Cancel transfer.
+- Retry failed transfer.
+- Resumable transfer where supported.
+- File size verification.
+- File integrity verification.
+- Destination folder selection.
+
+Never delete the original phone video automatically.
+
+6.3 Playlist Synchronization
+
+A mobile playlist must be transferable to the PC.
+
+Synchronize:
+
+- Playlist name.
+- Item order.
+- Video references.
+- Loop configuration.
+- Playback settings.
+- Audio settings.
+- Playlist metadata.
+
+Verify that all required media files are available before starting a PC playlist.
+
+---
+
+PART 7 — ADVANCED LIVE STREAMING ENGINE
+
+Implement a complete live streaming engine powered by FFmpeg.
+
+7.1 Video Input
+
+Support:
+
+- Single video.
+- Multiple videos.
+- Local playlist.
+- PC storage videos.
+- Mobile-uploaded videos.
+- Authorized LAN media sources.
+
+Support common FFmpeg-compatible formats.
+
+7.2 Streaming Destinations
+
+Support:
+
+- Facebook Live.
+- Custom RTMP.
+- Custom RTMPS.
+- Other compatible RTMP/RTMPS services.
+
+Allow users to save multiple streaming profiles.
+
+Each profile contains:
+
+- Platform name.
+- Server URL.
+- Stream key.
+- Resolution.
+- FPS.
+- Video bitrate.
+- Audio bitrate.
+- Encoder preference.
+
+Use secure storage for credentials.
+
+Do not log stream keys.
+
+7.3 Streaming Controls
+
+Provide:
+
+- Start Stream.
+- Stop Stream.
+- Restart Stream.
+- Pause/Resume where supported.
+- Streaming duration.
+- Connection status.
+- Current bitrate.
+- Output FPS.
+- Dropped frames where measurable.
+- Encoding speed.
+- Error details.
+
+Use an actual RTMP/RTMPS connection.
+
+Do not use simulated streaming.
+
+---
+
+PART 8 — ADVANCED VIDEO LOOP SYSTEM
+
+The video looping engine is a fundamental feature.
+
+8.1 Loop Modes
+
+Implement:
+
+1. Infinite Loop.
+2. Single Video Loop.
+3. Multiple Video Playlist Loop.
+4. Sequential Playback.
+5. Custom Playlist Loop.
+6. Limited Loop Count.
+7. Scheduled Playlist Loop.
+
+8.2 Infinite Loop
+
+Example:
+
+Video starts → Reaches the end → Automatically starts again → Continues indefinitely.
+
+The outgoing streaming connection must remain active during the loop.
+
+Use an FFmpeg pipeline that maintains one continuous output connection.
+
+Do not repeatedly stop and restart the RTMP session when a video finishes.
+
+8.3 Playlist Loop
+
+Example:
+
+Video 1 → Video 2 → Video 3 → Video 4 → Video 1 → Repeat.
+
+Provide:
+
+- Add video.
+- Remove video.
+- Reorder.
+- Rename.
+- Save.
+- Load.
+- Duplicate playlist.
+- Enable/disable item.
+- Set playback order.
+
+8.4 Seamless Transition
+
+Implement:
+
+- Direct cut.
+- Fade transition.
+- Crossfade where supported.
+- Audio continuity.
+- Video format normalization.
+- Frame-rate normalization.
+- Resolution normalization.
+
+Avoid unnecessary black screens and stream interruptions.
+
+8.5 Loop Settings
+
+Allow users to configure:
+
+- Infinite or limited loop.
+- Loop count.
+- Automatic restart.
+- Playlist repeat.
+- Individual video playback.
+- Transition duration.
+- Audio continuation.
+
+Display the current video, progress, duration, and loop count.
+
+---
+
+PART 9 — PROFESSIONAL AUDIO MIXER
+
+Build an independent audio mixing system.
+
+9.1 Video Audio
+
+- Video Audio ON/OFF.
+- Video Volume.
+- Video Mute.
+- Audio Gain.
+- Audio Monitoring where supported.
+
+9.2 Microphone Audio
+
+Support available microphone sources:
+
+- Android phone microphone.
+- PC microphone.
+- Supported external microphone.
+
+In Mobile + PC Mode, provide an option to transmit the phone microphone audio to the PC through a low-latency authenticated local network audio channel.
+
+The PC should also be able to capture its own microphone.
+
+In Mobile Only Mode, capture microphone audio locally.
+
+Use appropriate Android microphone foreground-service permissions and recording indicators.
+
+9.3 Independent Controls
+
+Allow:
+
+- Video audio only.
+- Microphone only.
+- Both together.
+- Both muted.
+- Independent volume sliders.
+- Audio level meters.
+- Clipping detection.
+- Audio gain control.
+
+9.4 Audio Routing
+
+Implement a proper audio processing pipeline.
+
+For PC Mode, microphone input must be available to the PC processing engine.
+
+For Mobile Mode, microphone input must be available to the mobile processing engine.
+
+Do not create nonfunctional microphone buttons.
+
+---
+
+PART 10 — STREAM RECORDING
+
+Implement real local stream recording.
+
+Support:
+
+- Record streaming output.
+- Start recording.
+- Stop recording.
+- Select recording folder.
+- Select recording format.
+- Recording duration.
+- File size.
+- Recording history.
+
+Allow streaming and recording simultaneously.
+
+Where possible, use a shared encoded output pipeline rather than unnecessary duplicate encoding.
+
+---
+
+PART 11 — ADVANCED DOWNLOADER
+
+Implement a real downloader using yt-dlp.
+
+The downloader must work in both operating modes.
+
+11.1 Mobile Only Mode
+
+yt-dlp runs through Android Termux.
+
+Files are downloaded to the configured mobile storage directory.
+
+11.2 Mobile + PC Mode
+
+yt-dlp runs on the PC server.
+
+Downloaded files are stored on PC storage.
+
+Users can optionally transfer completed downloads back to their phones.
+
+11.3 Downloader Features
+
+- URL input.
+- Extract media information.
+- Display available formats.
+- Video download.
+- Audio-only download.
+- Resolution selection.
+- Format selection.
+- MP3 extraction where supported.
+- MP4 conversion where supported.
+- Download queue.
+- Batch downloads.
+- Progress.
+- Speed.
+- Remaining time.
+- Pause/resume where supported.
+- Cancel.
+- Retry.
+- Download history.
+- File management.
+
+Use yt-dlp's actual supported extractors.
+
+Implement an update mechanism for yt-dlp.
+
+Respect website access permissions and applicable copyright restrictions.
+
+Do not bypass DRM, paywalls, or access controls.
+
+---
+
+PART 12 — BATCH VIDEO CONVERTER
+
+Use FFmpeg for real media conversion.
+
+Features:
+
+- Add multiple videos.
+- Select output format.
+- Select resolution.
+- Select bitrate.
+- Select codec.
+- Extract audio.
+- Convert video.
+- Batch processing.
+- Queue management.
+- Progress monitoring.
+- Cancel tasks.
+- Save presets.
+
+Use the selected processing engine.
+
+Mobile conversion must run on the phone.
+
+PC conversion must run on the computer.
+
+---
+
+PART 13 — LOGO AND WATERMARK OVERLAY
+
+Implement:
+
+- Logo image overlay.
+- Text watermark.
+- Position selection.
+- Size adjustment.
+- Opacity control.
+- Overlay duration.
+- Enable/disable controls.
+
+Use FFmpeg processing filters or a suitable equivalent.
+
+Do not modify the original file unless the user explicitly requests it.
+
+---
+
+PART 14 — SMART STREAMING SCHEDULER
+
+Allow users to schedule:
+
+- Streaming start.
+- Streaming stop.
+- Playlist start.
+- Playlist duration.
+- Recurring streaming.
+- Scheduled recording.
+
+Support separate scheduling in Mobile and PC modes.
+
+PC tasks should be scheduled and executed by the PC server.
+
+Mobile tasks should use appropriate Android scheduling and foreground execution.
+
+Clearly communicate platform limitations.
+
+---
+
+PART 15 — STREAM HEALTH MONITORING
+
+Display real-time processing information.
+
+Streaming Information
+
+- Stream status.
+- Duration.
+- Output resolution.
+- FPS.
+- Bitrate.
+- Network throughput.
+- Dropped frames.
+- Encoding speed.
+- Connection errors.
+
+System Information
+
+In Mobile Mode:
+
+- CPU usage where accessible.
+- RAM usage.
+- Storage.
+- Temperature where accessible.
+- Battery level.
+
+In PC Mode:
+
+- CPU usage.
+- GPU usage.
+- RAM.
+- VRAM where accessible.
+- Storage.
+- Network throughput.
+- GPU temperature where accessible.
+
+All statistics must be obtained from actual system information.
+
+---
+
+PART 16 — AUTOMATIC ERROR RECOVERY
+
+Implement a reliable recovery mechanism.
+
+Detect:
+
+- Network disconnection.
+- RTMP connection failure.
+- FFmpeg crash.
+- yt-dlp failure.
+- Missing media.
+- Storage shortage.
+- Encoding failure.
+- Audio source failure.
+- PC server disconnection.
+
+When an error occurs:
+
+1. Identify the failure.
+2. Log the actual error.
+3. Save task state.
+4. Notify the user.
+5. Attempt safe recovery when appropriate.
+6. Restore the task where possible.
+7. Report the result.
+
+Use configurable retry limits and backoff.
+
+Never create infinite uncontrolled restart loops.
+
+---
+
+PART 17 — REMOTE PC MANAGEMENT
+
+Create a dedicated PC Server Management interface.
+
+Features:
+
+- Discover PC.
+- Connect PC.
+- Disconnect PC.
+- Pair PC.
+- View server status.
+- Start server.
+- Stop server.
+- Restart server.
+- View active tasks.
+- View logs.
+- Manage media folders.
+- View PC hardware.
+- Check FFmpeg.
+- Check yt-dlp.
+- View available encoders.
+
+Remote shutdown and administrative commands must require authorization.
+
+---
+
+PART 18 — REMOTE CONTROL SECURITY
+
+Security is mandatory.
+
+Implement:
+
+- Secure device pairing.
+- Random authentication tokens.
+- Token revocation.
+- Request authentication.
+- Local network access controls.
+- Secure credential storage.
+- Input validation.
+- Upload restrictions.
+- Path traversal protection.
+- API rate limiting.
+- Safe command execution.
+
+Never expose arbitrary shell execution through the remote API.
+
+Never bind the PC server to all public network interfaces by default.
+
+Use an explicit trusted-device system.
+
+---
+
+PART 19 — UNIFIED PLAYLIST AND MEDIA LIBRARY
+
+Create one unified media library.
+
+Features:
+
+- Local media browsing.
+- PC media browsing.
+- Mobile media browsing.
+- Playlist creation.
+- Playlist editing.
+- Playlist synchronization.
+- Search.
+- Sort.
+- File metadata.
+- File validation.
+- Missing-file detection.
+
+Keep device-specific file paths separate from portable media identifiers.
+
+A playlist must not silently point to a file that is unavailable on the currently selected processing engine.
+
+---
+
+PART 20 — TASK MANAGER
+
+Create a unified Task Manager.
+
+Display:
+
+- Active streaming jobs.
+- Active downloads.
+- Active conversions.
+- Active transfers.
+- Recording jobs.
+- Scheduled jobs.
+
+Every task must include:
+
+- Task ID.
+- Processing device.
+- Task type.
+- Status.
+- Progress where measurable.
+- Start time.
+- Last update.
+- Error details.
+- Cancel operation.
+
+Use persistent task tracking.
+
+The PC server must own and maintain the lifecycle of PC processing tasks.
+
+The Android application must maintain the lifecycle of mobile tasks.
+
+---
+
+PART 21 — DATABASE AND SYNCHRONIZATION
+
+Use Room Database for Android.
+
+Use an appropriate persistent local database on the PC server, such as SQLite.
+
+Store:
+
+- User preferences.
+- Streaming profiles.
+- Playlist metadata.
+- Task history.
+- Download history.
+- Conversion history.
+- Scheduler settings.
+- Device pairing information.
+- Media metadata.
+
+Sensitive credentials must be encrypted.
+
+Implement configuration export/import.
+
+Synchronize portable configurations between Mobile and PC.
+
+Do not assume the two devices share the same physical file paths.
+
+---
+
+PART 22 — USER INTERFACE
+
+Create a professional dark streaming studio interface.
+
+Main navigation:
+
+1. Dashboard.
+2. Live Streaming.
+3. Playlist.
+4. Downloader.
+5. Audio Mixer.
+6. Converter.
+7. Recording.
+8. Task Manager.
+9. Remote PC.
+10. Engine Manager.
+11. History.
+12. Settings.
+
+Dashboard
+
+Display:
+
+- Current operating mode.
+- Active engine.
+- Connection status.
+- Current streaming status.
+- Current video.
+- Loop status.
+- Audio status.
+- CPU/GPU status.
+- Download activity.
+- Active tasks.
+
+Design Requirements
+
+- Modern dark interface.
+- Professional streaming controls.
+- Clean navigation.
+- Responsive layouts.
+- Real-time status indicators.
+- Clear error messages.
+- Video preview.
+- Audio meters.
+- Progress indicators.
+- Accessible controls.
+
+All buttons must have actual implementations.
+
+Do not create visual-only features.
+
+---
+
+PART 23 — APPLICATION SETTINGS
+
+Provide:
+
+General
+
+- Application theme.
+- Default processing mode.
+- Language.
+- Notifications.
+- Storage settings.
+
+Streaming
+
+- Default resolution.
+- Default FPS.
+- Default bitrate.
+- Default encoder.
+- Default platform.
+
+Audio
+
+- Default microphone.
+- Default video audio volume.
+- Default microphone volume.
+
+Termux
+
+- Installation status.
+- Dependency status.
+- Engine configuration.
+- Repair engine.
+
+PC Server
+
+- Saved PC devices.
+- Pairing management.
+- Server address.
+- Connection settings.
+- Security settings.
+
+Downloader
+
+- Default format.
+- Default resolution.
+- Download location.
+- Concurrent download limits.
+
+---
+
+PART 24 — SOFTWARE RELIABILITY
+
+The application must:
+
+- Handle missing dependencies.
+- Handle permission failures.
+- Handle unavailable files.
+- Handle device disconnection.
+- Handle PC server shutdown.
+- Handle network interruptions.
+- Handle invalid URLs.
+- Handle FFmpeg errors.
+- Handle insufficient storage.
+- Handle unsupported codecs.
+- Preserve task logs.
+- Avoid data corruption.
+
+Do not silently fail.
+
+Show useful error messages and troubleshooting instructions.
+
+---
+
+PART 25 — TESTING REQUIREMENTS
+
+Perform real testing.
+
+Mobile Testing
+
+- Termux detection.
+- Dependency installation.
+- FFmpeg execution.
+- yt-dlp execution.
+- Video loading.
+- Video loop.
+- Playlist loop.
+- Audio control.
+- Microphone capture.
+- RTMP streaming.
+- Recording.
+- Background operation.
+
+PC Testing
+
+- Server installation.
+- Server startup.
+- Device discovery.
+- QR pairing.
+- Authentication.
+- File upload.
+- Direct LAN media access.
+- FFmpeg execution.
+- GPU encoder detection.
+- Playlist processing.
+- Video looping.
+- Audio mixing.
+- RTMP streaming.
+- Recording.
+- Downloader.
+- Remote task control.
+
+Dual Mode Testing
+
+Verify:
+
+- Mobile Only works without a computer.
+- PC Mode works with an authenticated computer.
+- Switching modes preserves configuration.
+- PC jobs survive mobile disconnection.
+- Mobile tasks do not accidentally execute on PC.
+- PC tasks do not accidentally execute on mobile.
+- Reconnection restores actual task status.
+
+Do not mark tests successful without executing them.
+
+---
+
+PART 26 — DEVELOPMENT WORKFLOW
+
+Build this as a real software project.
+
+Follow these development stages:
+
+Stage 1: Foundation
+
+- Android project.
+- Application architecture.
+- Database.
+- Navigation.
+- Engine abstraction.
+
+Stage 2: Mobile Engine
+
+- Termux integration.
+- FFmpeg setup.
+- yt-dlp setup.
+- Mobile processing tests.
+
+Stage 3: Streaming
+
+- Video input.
+- RTMP output.
+- Loop system.
+- Playlist system.
+
+Stage 4: Audio
+
+- Video audio.
+- Microphone capture.
+- Audio mixer.
+- PC audio transport.
+
+Stage 5: Downloader
+
+- yt-dlp integration.
+- Download queue.
+- Conversion.
+
+Stage 6: PC Server
+
+- Desktop server.
+- FFmpeg integration.
+- yt-dlp integration.
+- Hardware detection.
+
+Stage 7: Remote Connection
+
+- Discovery.
+- Pairing.
+- Authentication.
+- File transfer.
+- Remote commands.
+
+Stage 8: Advanced Features
+
+- Recording.
+- Scheduler.
+- Monitoring.
+- Recovery.
+- Watermark.
+- Remote management.
+
+Stage 9: Testing
+
+- Real device testing.
+- Real PC testing.
+- Network testing.
+- Stability testing.
+
+Stage 10: Release
+
+- Final APK.
+- PC server installer or executable.
+- Installation instructions.
+- Configuration guide.
+- Troubleshooting guide.
+
+---
+
+PART 27 — STRICT DEVELOPMENT RULES
+
+1. Do not build a demo.
+2. Do not generate a fake streaming dashboard.
+3. Do not simulate FFmpeg execution.
+4. Do not simulate yt-dlp downloads.
+5. Do not use placeholder implementations for core features.
+6. Do not leave critical functions unimplemented.
+7. Do not require a mandatory external VPS.
+8. Do not hardcode stream credentials.
+9. Do not bypass Android permissions.
+10. Do not execute untrusted shell commands.
+11. Do not terminate PC streaming merely because the phone disconnects.
+12. Do not assume all Android devices support hardware encoding.
+13. Do not assume all PC GPUs support the same encoders.
+14. Do not claim seamless live-stream continuation when the processing engine has actually restarted.
+15. Do not claim an active task has moved between devices when it has not.
+16. Preserve previously working features when adding new modules.
+17. Test every major module before integrating it.
+18. Clearly report technical limitations.
+19. Provide complete source code.
+20. Prioritize actual functionality, reliability, and security.
+
+---
+
+PART 28 — FINAL DELIVERABLES
+
+Produce the following:
+
+Android
+
+- Complete Android Studio project.
+- Kotlin source code.
+- Jetpack Compose UI.
+- Termux integration.
+- Mobile FFmpeg engine.
+- Mobile yt-dlp integration.
+- Database.
+- APK build configuration.
+
+PC
+
+- Complete PC Server source code.
+- Installation scripts.
+- Server application.
+- FFmpeg integration.
+- yt-dlp integration.
+- Hardware encoder detection.
+- Remote API.
+- WebSocket communication.
+- Database.
+- Configuration files.
+
+Documentation
+
+- Android installation guide.
+- Termux setup guide.
+- PC installation guide.
+- Mobile-to-PC pairing guide.
+- Network configuration guide.
+- Streaming configuration guide.
+- Troubleshooting guide.
+- Build and release guide.
+
+Generate the actual APK and PC installer/executable when the build environment supports them.
+
+Do not provide imaginary download links or claim that a build has succeeded without verifying the build output.
+
+---
+
+FINAL PROJECT DEFINITION
+
+LoopCast Studio is a unified professional mobile and desktop-assisted streaming platform.
+
+It must provide:
+
+- Complete Mobile Only operation.
+- Complete Mobile + PC operation.
+- Mobile-to-PC remote control.
+- Mobile-to-PC video transfer.
+- Direct LAN media access.
+- Real FFmpeg streaming.
+- Continuous video loop streaming.
+- Playlist automation.
+- Facebook Live.
+- Custom RTMP/RTMPS.
+- Independent video and microphone audio control.
+- Microphone audio transmission to PC.
+- Stream recording.
+- Advanced downloader.
+- Batch conversion.
+- Logo and watermark.
+- Smart scheduler.
+- Stream health monitoring.
+- Automatic error recovery.
+- Secure remote PC management.
+
+The user must be able to start with only an Android phone and later add a computer without needing to replace the application.
+
+ONE APPLICATION. TWO PROCESSING MODES. ONE UNIFIED STREAMING STUDIO.
+
+Build the complete working product, not a demonstration.
