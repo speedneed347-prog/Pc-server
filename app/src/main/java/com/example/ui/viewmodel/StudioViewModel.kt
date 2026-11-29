@@ -29,11 +29,16 @@ import com.example.engine.PcDiscoveryClient
 import com.example.engine.ProcessingEngine
 import com.example.engine.RemotePcEngine
 import com.example.engine.TermuxBridge
+import com.example.model.ActiveDownloadProgress
 import com.example.model.AudioMixerState
+import com.example.model.AudioOutputFormat
 import com.example.model.AudioRoutingMode
 import com.example.model.DiscoveredPcServer
+import com.example.model.DownloadMode
 import com.example.model.EncoderPreference
+import com.example.model.LibraryStorageStats
 import com.example.model.LoopMode
+import com.example.model.MediaExportResult
 import com.example.model.MediaProbeInfo
 import com.example.model.MicSource
 import com.example.model.OperatingMode
@@ -42,6 +47,7 @@ import com.example.model.PcServerStatus
 import com.example.model.PlaylistSyncDto
 import com.example.model.PlaylistSyncItemDto
 import com.example.model.RemoteTaskDto
+import com.example.model.ResolvedDownloadPlan
 import com.example.model.ScheduleSyncDto
 import com.example.model.ServerLogLineDto
 import com.example.model.StreamRequest
@@ -57,6 +63,7 @@ import com.example.model.WatermarkConfig
 import com.example.security.InputValidator
 import com.example.service.ScheduledTaskWorker
 import com.example.service.StudioForegroundService
+import com.example.storage.MediaExportManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -123,6 +130,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     val downloadHistory: StateFlow<List<DownloadHistoryEntity>> = repository.downloadHistory
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    val personalMediaLibrary: StateFlow<List<DownloadHistoryEntity>> = repository.personalMediaLibrary
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
     val conversionPresets: StateFlow<List<ConversionPresetEntity>> = repository.conversionPresets
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
@@ -174,12 +184,25 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     private val _isBusy = MutableStateFlow(false)
     val isBusy: StateFlow<Boolean> = _isBusy.asStateFlow()
 
+    private val _activeDownloads = MutableStateFlow<Map<String, ActiveDownloadProgress>>(emptyMap())
+    val activeDownloads: StateFlow<Map<String, ActiveDownloadProgress>> = _activeDownloads.asStateFlow()
+
+    private val _libraryStorageStats = MutableStateFlow(mobileEngine.storageManager.getStorageStats())
+    val libraryStorageStats: StateFlow<LibraryStorageStats> = _libraryStorageStats.asStateFlow()
+
+    private val _activePlayerDownloadId = MutableStateFlow<String?>(null)
+    val activePlayerDownloadId: StateFlow<String?> = _activePlayerDownloadId.asStateFlow()
+
+    private val _pendingDuplicatePlan = MutableStateFlow<Pair<ResolvedDownloadPlan, DownloadHistoryEntity>?>(null)
+    val pendingDuplicatePlan: StateFlow<Pair<ResolvedDownloadPlan, DownloadHistoryEntity>?> = _pendingDuplicatePlan.asStateFlow()
+
     private val cancelledTransfers = mutableSetOf<String>()
 
     init {
         viewModelScope.launch {
             repository.ensureDefaultConversionPresets()
             mobileEngine.refreshHealth()
+            auditPersonalMediaLibrary(silent = true)
             val persisted = repository.settings.first()
             mobileEngine.refreshPermissionSnapshot(
                 userConsentGranted = persisted.termuxExternalExecutionConsent,
@@ -1045,67 +1068,404 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         extractMp3: Boolean,
         remuxMp4: Boolean
     ) {
+        val mode = if (audioOnly) DownloadMode.AUDIO_ONLY else DownloadMode.VIDEO_AUDIO
+        val audioFmt = if (audioOnly) {
+            if (extractMp3) AudioOutputFormat.MP3 else AudioOutputFormat.M4A
+        } else null
+        val selector = when {
+            formatId.isNotBlank() -> formatId
+            audioOnly -> "bestaudio/best"
+            else -> "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best"
+        }
+        val plan = ResolvedDownloadPlan(
+            url = url.trim(),
+            videoId = "",
+            title = title.ifBlank { url.trim() },
+            channelName = "",
+            thumbnailUrl = null,
+            durationSeconds = 0L,
+            mode = mode,
+            resolutionLabel = if (audioOnly) (audioFmt?.label ?: "Audio") else "Best Available",
+            ytDlpFormatSelector = selector,
+            targetExtension = if (audioOnly) (audioFmt?.extension ?: "m4a") else if (remuxMp4) "mp4" else "mkv",
+            mergeOutputFormat = if (!audioOnly && remuxMp4) "mp4" else null,
+            extractAudioFormat = audioFmt,
+            requiresFfmpeg = (!audioOnly && remuxMp4) || (audioOnly && extractMp3),
+            expectedSizeBytes = null
+        )
+        requestAdvancedDownload(plan, allowDuplicate = true)
+    }
+
+    fun requestAdvancedDownload(
+        plan: ResolvedDownloadPlan,
+        allowDuplicate: Boolean = false
+    ) {
         viewModelScope.launch {
-            val mode = settings.value.operatingMode
-            val taskId = "dl_${UUID.randomUUID().toString().take(8)}"
-            val outDir = "${settings.value.termuxWorkDir.trimEnd('/')}/downloads"
-
-            repository.upsertTask(
-                StudioTaskEntity(
-                    taskId = taskId,
-                    engineDevice = mode.name,
-                    taskType = TaskType.DOWNLOAD.name,
-                    status = TaskStatus.RUNNING.name,
-                    title = title.ifBlank { url }
+            if (!InputValidator.isValidDownloadUrl(plan.url)) {
+                showBanner("Enter a valid http:// or https:// media URL.", isError = true)
+                return@launch
+            }
+            if (!allowDuplicate) {
+                val existing = repository.findCompletedDuplicate(
+                    videoId = plan.videoId,
+                    url = plan.url,
+                    downloadMode = plan.mode.name,
+                    resolution = plan.resolutionLabel,
+                    formatExt = plan.targetExtension
                 )
-            )
-            repository.saveDownloadHistory(
-                DownloadHistoryEntity(
-                    downloadId = taskId,
-                    url = url,
-                    title = title.ifBlank { url },
-                    formatId = formatId.ifBlank { "best" },
-                    audioOnly = audioOnly,
-                    outputPath = if (mode == OperatingMode.MOBILE_ONLY) outDir else "PC:downloads/",
-                    engineDevice = mode.name,
-                    status = TaskStatus.RUNNING.name
-                )
-            )
-
-            when (val res = activeEngine().startDownload(taskId, url, formatId, audioOnly, extractMp3, remuxMp4, outDir)) {
-                is EngineResult.Success -> {
-                    val status = if (mode == OperatingMode.MOBILE_ONLY) TaskStatus.COMPLETED else TaskStatus.RUNNING
-                    repository.updateTaskState(taskId, status.name, if (status == TaskStatus.COMPLETED) 1f else 0.1f, null)
-                    repository.saveDownloadHistory(
-                        DownloadHistoryEntity(
-                            downloadId = taskId,
-                            url = url,
-                            title = title.ifBlank { url },
-                            formatId = formatId.ifBlank { "best" },
-                            audioOnly = audioOnly,
-                            outputPath = if (mode == OperatingMode.MOBILE_ONLY) outDir else "PC:downloads/",
-                            engineDevice = mode.name,
-                            status = status.name
-                        )
-                    )
-                    showBanner(res.message)
+                if (existing != null && File(existing.outputPath).exists()) {
+                    _pendingDuplicatePlan.value = plan to existing
+                    return@launch
                 }
-                is EngineResult.Failure -> {
-                    repository.updateTaskState(taskId, TaskStatus.FAILED.name, 0f, res.reason)
-                    repository.saveDownloadHistory(
-                        DownloadHistoryEntity(
-                            downloadId = taskId,
-                            url = url,
-                            title = title.ifBlank { url },
-                            formatId = formatId.ifBlank { "best" },
-                            audioOnly = audioOnly,
-                            outputPath = outDir,
-                            engineDevice = mode.name,
-                            status = TaskStatus.FAILED.name,
-                            errorMessage = res.reason
-                        )
+            }
+            executeAdvancedDownload(plan)
+        }
+    }
+
+    fun confirmDuplicateDownload() {
+        val pending = _pendingDuplicatePlan.value ?: return
+        _pendingDuplicatePlan.value = null
+        viewModelScope.launch {
+            executeAdvancedDownload(pending.first)
+        }
+    }
+
+    fun dismissDuplicateDownload() {
+        _pendingDuplicatePlan.value = null
+    }
+
+    private suspend fun executeAdvancedDownload(plan: ResolvedDownloadPlan) {
+        val opMode = settings.value.operatingMode
+        val taskId = "dl_${UUID.randomUUID().toString().take(8)}"
+        val now = System.currentTimeMillis()
+        val isAudioOnly = plan.mode == DownloadMode.AUDIO_ONLY
+
+        val initialProgress = ActiveDownloadProgress(
+            taskId = taskId,
+            title = plan.title,
+            url = plan.url,
+            mode = plan.mode,
+            resolutionLabel = plan.resolutionLabel,
+            stage = "Preparing download",
+            progressPercent = 0f,
+            downloadedBytes = 0L,
+            totalBytes = plan.expectedSizeBytes ?: 0L
+        )
+        _activeDownloads.update { it + (taskId to initialProgress) }
+
+        repository.upsertTask(
+            StudioTaskEntity(
+                taskId = taskId,
+                engineDevice = opMode.name,
+                taskType = TaskType.DOWNLOAD.name,
+                status = TaskStatus.RUNNING.name,
+                title = "${plan.title} (${plan.resolutionLabel})"
+            )
+        )
+        repository.saveDownloadHistory(
+            DownloadHistoryEntity(
+                downloadId = taskId,
+                url = plan.url,
+                title = plan.title,
+                formatId = plan.ytDlpFormatSelector,
+                audioOnly = isAudioOnly,
+                outputPath = "",
+                engineDevice = opMode.name,
+                status = TaskStatus.RUNNING.name,
+                fileSizeBytes = plan.expectedSizeBytes ?: 0L,
+                errorMessage = null,
+                createdAt = now,
+                videoId = plan.videoId,
+                channelName = plan.channelName,
+                thumbnailUrl = plan.thumbnailUrl,
+                downloadMode = plan.mode.name,
+                resolution = plan.resolutionLabel,
+                formatExt = plan.targetExtension,
+                durationSeconds = plan.durationSeconds,
+                lastPlaybackPositionMs = 0L,
+                sha256Checksum = null,
+                isVerifiedPlayable = false
+            )
+        )
+
+        val result = activeEngine().startAdvancedDownload(
+            taskId = taskId,
+            plan = plan,
+            onProgress = { progress ->
+                _activeDownloads.update { map ->
+                    if (map.containsKey(taskId)) map + (taskId to progress) else map
+                }
+            }
+        )
+
+        _activeDownloads.update { it - taskId }
+        refreshLibraryStorageStats()
+
+        when (result) {
+            is EngineResult.Success -> {
+                val done = result.data
+                val finalStatus = if (opMode == OperatingMode.MOBILE_ONLY && done.isVerifiedPlayable) {
+                    TaskStatus.COMPLETED.name
+                } else if (opMode == OperatingMode.MOBILE_PLUS_PC) {
+                    TaskStatus.RUNNING.name
+                } else {
+                    TaskStatus.FAILED.name
+                }
+                repository.updateTaskState(
+                    taskId,
+                    finalStatus,
+                    if (finalStatus == TaskStatus.COMPLETED.name) 1f else 0.1f,
+                    null
+                )
+                repository.saveDownloadHistory(
+                    DownloadHistoryEntity(
+                        downloadId = taskId,
+                        url = plan.url,
+                        title = plan.title,
+                        formatId = plan.ytDlpFormatSelector,
+                        audioOnly = isAudioOnly,
+                        outputPath = done.localFilePath,
+                        engineDevice = opMode.name,
+                        status = finalStatus,
+                        fileSizeBytes = done.fileSizeBytes,
+                        errorMessage = null,
+                        createdAt = now,
+                        videoId = plan.videoId,
+                        channelName = plan.channelName,
+                        thumbnailUrl = plan.thumbnailUrl,
+                        downloadMode = plan.mode.name,
+                        resolution = done.resolutionLabel,
+                        formatExt = done.formatExt,
+                        durationSeconds = done.durationSeconds,
+                        lastPlaybackPositionMs = 0L,
+                        sha256Checksum = done.sha256Checksum,
+                        isVerifiedPlayable = done.isVerifiedPlayable
                     )
-                    showBanner(res.reason, isError = true, troubleshooting = res.troubleshooting)
+                )
+                showBanner(result.message.ifBlank { "Saved '${plan.title}' to LoopCast Personal Media Library." })
+            }
+            is EngineResult.Failure -> {
+                val cancelled = result.reason.contains("cancelled", ignoreCase = true)
+                val finalStatus = if (cancelled) TaskStatus.CANCELLED.name else TaskStatus.FAILED.name
+                repository.updateTaskState(taskId, finalStatus, 0f, result.reason)
+                repository.saveDownloadHistory(
+                    DownloadHistoryEntity(
+                        downloadId = taskId,
+                        url = plan.url,
+                        title = plan.title,
+                        formatId = plan.ytDlpFormatSelector,
+                        audioOnly = isAudioOnly,
+                        outputPath = "",
+                        engineDevice = opMode.name,
+                        status = finalStatus,
+                        fileSizeBytes = 0L,
+                        errorMessage = result.reason,
+                        createdAt = now,
+                        videoId = plan.videoId,
+                        channelName = plan.channelName,
+                        thumbnailUrl = plan.thumbnailUrl,
+                        downloadMode = plan.mode.name,
+                        resolution = plan.resolutionLabel,
+                        formatExt = plan.targetExtension,
+                        durationSeconds = plan.durationSeconds,
+                        lastPlaybackPositionMs = 0L,
+                        sha256Checksum = null,
+                        isVerifiedPlayable = false
+                    )
+                )
+                showBanner(result.reason, isError = !cancelled, troubleshooting = result.troubleshooting)
+            }
+        }
+    }
+
+    fun cancelActiveDownload(taskId: String) {
+        viewModelScope.launch {
+            mobileEngine.downloadBridgeServer.requestCancel(taskId)
+            activeEngine().cancelTask(taskId)
+            _activeDownloads.update { map ->
+                val cur = map[taskId] ?: return@update map
+                map + (taskId to cur.copy(stage = "Cancelling...", isCancellable = false))
+            }
+            showBanner("Cancelling download...")
+        }
+    }
+
+    // --- Personal Media Library, Built-In Player & Explicit Exports ---
+
+    fun refreshLibraryStorageStats() {
+        viewModelScope.launch(Dispatchers.IO) {
+            _libraryStorageStats.value = mobileEngine.storageManager.getStorageStats()
+        }
+    }
+
+    fun auditPersonalMediaLibrary(silent: Boolean = false) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val all = repository.getAllDownloadsSnapshot()
+            val actions = mobileEngine.storageManager.auditEntries(all)
+            actions.forEach { act ->
+                repository.updateDownloadVerification(
+                    downloadId = act.downloadId,
+                    status = act.newStatus,
+                    errorMessage = act.errorMessage,
+                    verified = act.verifiedPlayable
+                )
+            }
+            _libraryStorageStats.value = mobileEngine.storageManager.getStorageStats()
+            if (!silent) {
+                val issues = actions.count { it.newStatus != "COMPLETED" }
+                showBanner(
+                    text = if (issues == 0) {
+                        "All Personal Media Library files verified intact and playable."
+                    } else {
+                        "Integrity scan updated $issues item(s) (missing, interrupted, or corrupted)."
+                    },
+                    isError = issues > 0
+                )
+            }
+        }
+    }
+
+    fun cleanTemporaryDownloadCache() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val reclaimed = mobileEngine.storageManager.cleanTemporaryStaging()
+            _libraryStorageStats.value = mobileEngine.storageManager.getStorageStats()
+            val mb = reclaimed / (1024.0 * 1024.0)
+            showBanner(
+                String.format(
+                    java.util.Locale.US,
+                    "Cleared %.1f MB of temporary staging files. Completed downloads remain safely preserved.",
+                    mb
+                )
+            )
+        }
+    }
+
+    fun openInAppPlayer(entry: DownloadHistoryEntity) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val file = File(entry.outputPath)
+            if (entry.outputPath.isBlank() || !file.exists() || !file.isFile) {
+                repository.updateDownloadVerification(
+                    downloadId = entry.downloadId,
+                    status = "MISSING_FILE",
+                    errorMessage = "Media file is missing from LoopCast library.",
+                    verified = false
+                )
+                showBanner("Cannot play '${entry.title}': file is missing from LoopCast storage.", isError = true)
+                return@launch
+            }
+            val check = mobileEngine.storageManager.verifyMediaFile(
+                file = file,
+                expectedSha256 = entry.sha256Checksum,
+                extensionHint = entry.formatExt
+            )
+            if (!check.isValid) {
+                repository.updateDownloadVerification(
+                    downloadId = entry.downloadId,
+                    status = "CORRUPTED",
+                    errorMessage = check.failureReason ?: "Corrupted media file.",
+                    verified = false
+                )
+                showBanner("Cannot play '${entry.title}': ${check.failureReason ?: "file is corrupted."}", isError = true)
+                return@launch
+            }
+            _activePlayerDownloadId.value = entry.downloadId
+        }
+    }
+
+    fun closeInAppPlayer() {
+        _activePlayerDownloadId.value = null
+    }
+
+    fun savePlaybackPosition(downloadId: String, positionMs: Long) {
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.updateDownloadPlaybackPosition(downloadId, positionMs)
+        }
+    }
+
+    fun renameDownloadedMedia(downloadId: String, newTitle: String) {
+        val cleaned = newTitle.trim()
+        if (cleaned.isBlank()) {
+            showBanner("Title cannot be empty.", isError = true)
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val entry = repository.getDownloadById(downloadId)
+            if (entry == null) {
+                showBanner("Media item not found.", isError = true)
+                return@launch
+            }
+            val newPath = if (mobileEngine.storageManager.isManagedLibraryFile(entry.outputPath)) {
+                val renamed = mobileEngine.storageManager.renameLibraryFile(entry.outputPath, cleaned)
+                renamed.getOrElse { ex ->
+                    showBanner("Rename failed: ${ex.message}", isError = true)
+                    return@launch
+                }.absolutePath
+            } else {
+                entry.outputPath
+            }
+            repository.renameDownloadEntry(downloadId, cleaned, newPath)
+            showBanner("Renamed to '$cleaned'.")
+        }
+    }
+
+    fun deleteDownloadedMedia(downloadId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val entry = repository.getDownloadById(downloadId)
+            if (entry != null && mobileEngine.storageManager.isManagedLibraryFile(entry.outputPath)) {
+                mobileEngine.storageManager.deleteLibraryFile(entry.outputPath)
+            }
+            repository.deleteDownloadHistory(downloadId)
+            if (_activePlayerDownloadId.value == downloadId) {
+                _activePlayerDownloadId.value = null
+            }
+            _libraryStorageStats.value = mobileEngine.storageManager.getStorageStats()
+            showBanner("Deleted '${entry?.title ?: "media"}' from LoopCast Personal Media Library.")
+        }
+    }
+
+    fun exportDownloadedMediaToSaf(downloadId: String, destinationUri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val entry = repository.getDownloadById(downloadId)
+            if (entry == null || entry.outputPath.isBlank()) {
+                showBanner("Media item not found for export.", isError = true)
+                return@launch
+            }
+            when (val res = MediaExportManager.exportToSafUri(appContext, File(entry.outputPath), destinationUri)) {
+                is MediaExportResult.Success -> {
+                    repository.log("MediaExport", "INFO", "${res.destinationLabel} (${res.bytesCopied} bytes)")
+                    showBanner("${res.destinationLabel}. Original copy kept in LoopCast Library.")
+                }
+                is MediaExportResult.Failure -> {
+                    repository.log("MediaExport", "ERROR", res.reason)
+                    showBanner(res.reason, isError = true)
+                }
+            }
+        }
+    }
+
+    fun exportDownloadedMediaToGallery(downloadId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val entry = repository.getDownloadById(downloadId)
+            if (entry == null || entry.outputPath.isBlank()) {
+                showBanner("Media item not found for Gallery export.", isError = true)
+                return@launch
+            }
+            val isAudio = entry.audioOnly || entry.downloadMode == DownloadMode.AUDIO_ONLY.name
+            val res = MediaExportManager.exportToGallery(
+                context = appContext,
+                sourceFile = File(entry.outputPath),
+                displayTitle = entry.title,
+                extension = entry.formatExt,
+                isAudioOnly = isAudio
+            )
+            when (res) {
+                is MediaExportResult.Success -> {
+                    repository.log("MediaExport", "INFO", "${res.destinationLabel} (${res.bytesCopied} bytes)")
+                    showBanner("${res.destinationLabel}. Original copy kept in LoopCast Library.")
+                }
+                is MediaExportResult.Failure -> {
+                    repository.log("MediaExport", "ERROR", res.reason)
+                    showBanner(res.reason, isError = true)
                 }
             }
         }
@@ -1390,6 +1750,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     override fun onCleared() {
         micAudioStreamer.stopCapture()
         lanMediaServer.stop()
+        mobileEngine.downloadBridgeServer.stop()
         pcDiscoveryClient.stopMdnsDiscovery()
         // Notice: We intentionally do NOT send stop commands to the PC Server on Android close!
         super.onCleared()

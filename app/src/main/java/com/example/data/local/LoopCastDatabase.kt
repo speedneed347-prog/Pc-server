@@ -4,6 +4,8 @@ import android.content.Context
 import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
     entities = [
@@ -19,7 +21,7 @@ import androidx.room.RoomDatabase
         RecordingHistoryEntity::class,
         LogEntryEntity::class
     ],
-    version = 1,
+    version = 2,
     exportSchema = false
 )
 abstract class LoopCastDatabase : RoomDatabase() {
@@ -35,15 +37,32 @@ abstract class LoopCastDatabase : RoomDatabase() {
         @Volatile
         private var INSTANCE: LoopCastDatabase? = null
 
+        val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE download_history ADD COLUMN videoId TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE download_history ADD COLUMN channelName TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE download_history ADD COLUMN thumbnailUrl TEXT")
+                db.execSQL("ALTER TABLE download_history ADD COLUMN downloadMode TEXT NOT NULL DEFAULT 'VIDEO_AUDIO'")
+                db.execSQL("ALTER TABLE download_history ADD COLUMN resolution TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE download_history ADD COLUMN formatExt TEXT NOT NULL DEFAULT 'mp4'")
+                db.execSQL("ALTER TABLE download_history ADD COLUMN durationSeconds INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE download_history ADD COLUMN lastPlaybackPositionMs INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE download_history ADD COLUMN sha256Checksum TEXT")
+                db.execSQL("ALTER TABLE download_history ADD COLUMN isVerifiedPlayable INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
         fun getInstance(context: Context): LoopCastDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
                     context.applicationContext,
                     LoopCastDatabase::class.java,
                     "loopcast_studio.db"
-                ).fallbackToDestructiveMigration(dropAllTables = true).build().also {
-                    INSTANCE = it
-                }
+                )
+                    .addMigrations(MIGRATION_1_2)
+                    .fallbackToDestructiveMigration(dropAllTables = false)
+                    .build()
+                    .also { INSTANCE = it }
             }
         }
     }

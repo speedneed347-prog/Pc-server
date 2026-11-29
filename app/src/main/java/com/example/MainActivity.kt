@@ -78,12 +78,14 @@ import com.example.ui.screens.DownloaderScreen
 import com.example.ui.screens.EngineManagerScreen
 import com.example.ui.screens.HistoryScreen
 import com.example.ui.screens.LiveStreamingScreen
+import com.example.ui.screens.PersonalMediaLibraryScreen
 import com.example.ui.screens.PlaylistLibraryScreen
 import com.example.ui.screens.RecordingScreen
 import com.example.ui.screens.RemotePcScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.SetupWizardScreen
 import com.example.ui.screens.TaskManagerScreen
+import com.example.ui.screens.VideoPlayerScreen
 import com.example.ui.theme.BroadcastCrimson
 import com.example.ui.theme.ElectricCyan
 import com.example.ui.theme.LoopCastStudioTheme
@@ -112,6 +114,8 @@ fun LoopCastStudioRoot(viewModel: StudioViewModel) {
     val banner by viewModel.bannerMessage.collectAsStateWithLifecycle()
     val mobileTelemetry by viewModel.mobileTelemetry.collectAsStateWithLifecycle()
     val pcTelemetry by viewModel.pcTelemetry.collectAsStateWithLifecycle()
+    val activePlayerDownloadId by viewModel.activePlayerDownloadId.collectAsStateWithLifecycle()
+    val downloadHistory by viewModel.downloadHistory.collectAsStateWithLifecycle()
 
     var forceShowWizard by remember { mutableStateOf(false) }
 
@@ -149,6 +153,27 @@ fun LoopCastStudioRoot(viewModel: StudioViewModel) {
         }
         LaunchedEffect(settings.setupCompleted) {
             if (settings.setupCompleted) forceShowWizard = false
+        }
+        return
+    }
+
+    val activePlayerEntry = activePlayerDownloadId?.let { id ->
+        downloadHistory.firstOrNull { it.downloadId == id }
+    }
+    if (activePlayerEntry != null) {
+        Box(modifier = Modifier.fillMaxSize()) {
+            VideoPlayerScreen(
+                entry = activePlayerEntry,
+                viewModel = viewModel,
+                onClose = { viewModel.closeInAppPlayer() }
+            )
+            StudioBannerHost(
+                banner = banner,
+                onDismiss = { viewModel.clearBanner() },
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 64.dp)
+            )
         }
         return
     }
@@ -301,7 +326,16 @@ fun LoopCastStudioRoot(viewModel: StudioViewModel) {
                                     PlaylistLibraryScreen(viewModel = viewModel)
                                 }
                                 composable(StudioDestination.DOWNLOADER.route) {
-                                    DownloaderScreen(viewModel = viewModel)
+                                    DownloaderScreen(
+                                        viewModel = viewModel,
+                                        onOpenMediaLibrary = { navigateTo(StudioDestination.MEDIA_LIBRARY) }
+                                    )
+                                }
+                                composable(StudioDestination.MEDIA_LIBRARY.route) {
+                                    PersonalMediaLibraryScreen(
+                                        viewModel = viewModel,
+                                        onOpenDownloader = { navigateTo(StudioDestination.DOWNLOADER) }
+                                    )
                                 }
                                 composable(StudioDestination.AUDIO_MIXER.route) {
                                     AudioMixerScreen(viewModel = viewModel)

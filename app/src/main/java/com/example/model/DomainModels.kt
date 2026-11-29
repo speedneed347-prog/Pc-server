@@ -403,3 +403,109 @@ data class StudioEngineLog(
     val level: String,
     val message: String
 )
+
+enum class DownloadMode(val label: String, val shortLabel: String, val description: String) {
+    VIDEO_AUDIO(
+        label = "Download Video + Audio",
+        shortLabel = "Video + Audio",
+        description = "Best compatible audio paired with selected video (prefers MP4; merges via FFmpeg only when needed)"
+    ),
+    VIDEO_ONLY(
+        label = "Download Video Without Audio",
+        shortLabel = "Video Only",
+        description = "Downloads selected video stream only with original quality and container — no audio track"
+    ),
+    AUDIO_ONLY(
+        label = "Download Audio Only",
+        shortLabel = "Audio Only",
+        description = "Extracts audio track in M4A, MP3, or OPUS using FFmpeg conversion only when required"
+    )
+}
+
+enum class AudioOutputFormat(
+    val label: String,
+    val extension: String,
+    val mimeType: String,
+    val description: String
+) {
+    M4A("M4A", "m4a", "audio/mp4", "Native AAC/M4A (fast, no re-encode when source is M4A)"),
+    MP3("MP3", "mp3", "audio/mpeg", "Universal MP3 (FFmpeg conversion via libmp3lame)"),
+    OPUS("OPUS", "opus", "audio/opus", "High-efficiency OPUS (native WebM/Opus or FFmpeg)")
+}
+
+data class ResolutionOption(
+    val height: Int,
+    val width: Int?,
+    val label: String,
+    val badge: String?,
+    val fps: Int?,
+    val primaryFormatId: String,
+    val candidateFormatIds: List<String>,
+    val containerExt: String,
+    val vcodec: String,
+    val acodec: String,
+    val isProgressive: Boolean,
+    val requiresSeparateAudioMerge: Boolean,
+    val pairedAudioFormatId: String?,
+    val estimatedSizeBytes: Long?,
+    val isExactSize: Boolean
+)
+
+data class AudioQualityOption(
+    val formatId: String,
+    val label: String,
+    val bitrateKbps: Int,
+    val ext: String,
+    val acodec: String,
+    val language: String?,
+    val channels: Int?,
+    val estimatedSizeBytes: Long?,
+    val isExactSize: Boolean
+)
+
+data class ResolvedDownloadPlan(
+    val url: String,
+    val videoId: String,
+    val title: String,
+    val channelName: String,
+    val thumbnailUrl: String?,
+    val durationSeconds: Long,
+    val mode: DownloadMode,
+    val resolutionLabel: String,
+    val ytDlpFormatSelector: String,
+    val targetExtension: String,
+    val mergeOutputFormat: String?,
+    val extractAudioFormat: AudioOutputFormat?,
+    val requiresFfmpeg: Boolean,
+    val expectedSizeBytes: Long?
+)
+
+data class ActiveDownloadProgress(
+    val taskId: String,
+    val title: String,
+    val url: String,
+    val mode: DownloadMode,
+    val resolutionLabel: String,
+    val stage: String = "Preparing",
+    val progressPercent: Float = 0f,
+    val downloadedBytes: Long = 0L,
+    val totalBytes: Long = 0L,
+    val speedBytesPerSec: Long = 0L,
+    val etaSeconds: Long = -1L,
+    val isCancellable: Boolean = true
+)
+
+data class LibraryStorageStats(
+    val libraryDirectoryPath: String,
+    val completedFileCount: Int = 0,
+    val libraryUsedBytes: Long = 0L,
+    val tempStagingBytes: Long = 0L,
+    val deviceAvailableBytes: Long = 0L,
+    val deviceTotalBytes: Long = 0L
+)
+
+sealed class MediaExportResult {
+    data class Success(val destinationLabel: String, val bytesCopied: Long) : MediaExportResult()
+    data class Failure(val reason: String) : MediaExportResult()
+}
+

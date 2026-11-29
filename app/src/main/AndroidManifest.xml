@@ -22,6 +22,11 @@
     <!-- Official Termux RUN_COMMAND Integration (Mobile Only Mode) -->
     <uses-permission android:name="com.termux.permission.RUN_COMMAND" />
 
+    <!-- Legacy Gallery export only on Android 7-9 (Android 10+ uses zero-permission Scoped Storage MediaStore) -->
+    <uses-permission
+        android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        android:maxSdkVersion="28" />
+
     <!-- Explicit package visibility for Termux (Play-policy compliant; avoids QUERY_ALL_PACKAGES) -->
     <queries>
         <package android:name="com.termux" />
@@ -43,6 +48,7 @@
 
         <activity
             android:name=".MainActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
             android:exported="true"
             android:label="@string/app_name"
             android:theme="@style/Theme.MyApplication">

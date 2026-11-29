@@ -135,8 +135,38 @@ interface HistoryDao {
     @Query("SELECT * FROM download_history ORDER BY createdAt DESC")
     fun observeDownloads(): Flow<List<DownloadHistoryEntity>>
 
+    @Query("SELECT * FROM download_history WHERE status = 'COMPLETED' AND isVerifiedPlayable = 1 ORDER BY createdAt DESC")
+    fun observePersonalLibrary(): Flow<List<DownloadHistoryEntity>>
+
+    @Query("SELECT * FROM download_history ORDER BY createdAt DESC")
+    suspend fun getAllDownloadsSnapshot(): List<DownloadHistoryEntity>
+
+    @Query("SELECT * FROM download_history WHERE downloadId = :downloadId LIMIT 1")
+    suspend fun getDownloadById(downloadId: String): DownloadHistoryEntity?
+
+    @Query("SELECT * FROM download_history WHERE status = 'COMPLETED' AND isVerifiedPlayable = 1 AND ((:videoId != '' AND videoId = :videoId) OR url = :url) AND downloadMode = :downloadMode AND resolution = :resolution AND formatExt = :formatExt LIMIT 1")
+    suspend fun findCompletedDuplicate(
+        videoId: String,
+        url: String,
+        downloadMode: String,
+        resolution: String,
+        formatExt: String
+    ): DownloadHistoryEntity?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertDownload(entry: DownloadHistoryEntity)
+
+    @Query("UPDATE download_history SET lastPlaybackPositionMs = :positionMs WHERE downloadId = :downloadId")
+    suspend fun updatePlaybackPosition(downloadId: String, positionMs: Long)
+
+    @Query("UPDATE download_history SET title = :newTitle, outputPath = :newOutputPath WHERE downloadId = :downloadId")
+    suspend fun renameDownload(downloadId: String, newTitle: String, newOutputPath: String)
+
+    @Query("UPDATE download_history SET status = :status, errorMessage = :errorMessage, isVerifiedPlayable = :verified WHERE downloadId = :downloadId")
+    suspend fun updateDownloadVerification(downloadId: String, status: String, errorMessage: String?, verified: Boolean)
+
+    @Query("DELETE FROM download_history WHERE downloadId = :downloadId")
+    suspend fun deleteDownloadById(downloadId: String)
 
     @Query("SELECT * FROM conversion_presets ORDER BY id ASC")
     fun observePresets(): Flow<List<ConversionPresetEntity>>

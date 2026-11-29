@@ -8,10 +8,12 @@ import android.media.MediaCodecList
 import android.os.BatteryManager
 import android.os.Environment
 import android.os.StatFs
+import com.example.model.ActiveDownloadProgress
 import com.example.model.AudioMixerState
 import com.example.model.MediaFormatOption
 import com.example.model.MediaProbeInfo
 import com.example.model.OperatingMode
+import com.example.model.ResolvedDownloadPlan
 import com.example.model.StreamRequest
 import com.example.model.StreamTelemetry
 import com.example.model.StudioEngineLog
@@ -19,6 +21,7 @@ import com.example.model.SystemHealthMetrics
 import com.example.model.TermuxEnvironmentStatus
 import com.example.security.InputValidator
 import com.example.security.TermuxSecurityPolicy
+import com.example.storage.PersonalMediaStorageManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -35,7 +38,9 @@ import java.io.File
  */
 class MobileTermuxEngine(
     private val context: Context,
-    val termuxBridge: TermuxBridge
+    val termuxBridge: TermuxBridge,
+    val storageManager: PersonalMediaStorageManager = PersonalMediaStorageManager(context),
+    val downloadBridgeServer: TermuxDownloadBridgeServer = TermuxDownloadBridgeServer(storageManager)
 ) : ProcessingEngine {
 
     override val mode: OperatingMode = OperatingMode.MOBILE_ONLY
@@ -413,6 +418,110 @@ class MobileTermuxEngine(
         }
     }
 
+    override suspend fun startAdvancedDownload(
+        taskId: String,
+        plan: ResolvedDownloadPlan,
+        onProgress: (ActiveDownloadProgress) -> Unit
+    ): EngineResult<CompletedDownloadResult> {
+        if (!InputValidator.isValidDownloadUrl(plan.url)) {
+            return EngineResult.Failure("Invalid download URL.")
+        }
+
+        val requiredBytes = plan.expectedSizeBytes ?: (15L * 1024L * 1024L)
+        if (!storageManager.hasSufficientSpace(requiredBytes)) {
+            val availMb = storageManager.getStorageStats().deviceAvailableBytes / (1024L * 1024L)
+            return EngineResult.Failure(
+                reason = "Low device storage (${availMb} MB available). Free up space before downloading.",
+                troubleshooting = "Delete unneeded media or clear temporary cache from Personal Media Library."
+            )
+        }
+
+        val registration = downloadBridgeServer.registerJob(
+            taskId = taskId,
+            title = plan.title,
+            url = plan.url,
+            mode = plan.mode,
+            resolutionLabel = plan.resolutionLabel,
+            onProgress = onProgress
+        )
+
+        emitLog(
+            "MobileDownloader",
+            "INFO",
+            "Starting ${plan.mode.shortLabel} download (${plan.resolutionLabel}, selector=${plan.ytDlpFormatSelector}, ffmpeg=${plan.requiresFfmpeg}) via Termux -> LoopCast private library bridge."
+        )
+
+        val res = try {
+            termuxBridge.executeDownloadWithBridge(
+                taskId = taskId,
+                plan = plan,
+                bridgeBaseUrl = registration.bridgeBaseUrl,
+                bearerToken = registration.bearerToken
+            )
+        } catch (t: Throwable) {
+            downloadBridgeServer.unregisterJob(taskId)
+            return EngineResult.Failure(
+                reason = "Download execution interrupted: ${t.message ?: t::class.java.simpleName}",
+                troubleshooting = "Verify Termux is installed, authorized, and not battery-restricted."
+            )
+        }
+
+        val wasCancelled = downloadBridgeServer.isCancelled(taskId) || res.exitCode == 130
+        val (transferred, transferError) = downloadBridgeServer.consumeTransferredFile(taskId)
+
+        if (wasCancelled) {
+            transferred?.localLibraryFile?.let { storageManager.deleteLibraryFile(it.absolutePath) }
+            emitLog("MobileDownloader", "WARN", "Download cancelled by user: $taskId")
+            return EngineResult.Failure("Download cancelled by user.")
+        }
+
+        if (!res.executed || res.exitCode != 0) {
+            transferred?.localLibraryFile?.let { storageManager.deleteLibraryFile(it.absolutePath) }
+            val err = YtDlpMetadataParser.sanitizeErrorForUi(
+                rawError = transferError ?: res.stderr.ifBlank { res.errorMessage },
+                fallback = "Download failed (exit ${res.exitCode})."
+            )
+            emitLog("MobileDownloader", "ERROR", "Download failed ($taskId): $err | raw=${res.stderr.take(300)}")
+            return EngineResult.Failure(
+                reason = err,
+                troubleshooting = res.recoveryAction
+                    ?: "Ensure Termux has yt-dlp, Python, and FFmpeg installed and internet connectivity is active."
+            )
+        }
+
+        if (transferred == null || !transferred.verification.isValid || !transferred.localLibraryFile.exists()) {
+            val reason = transferError
+                ?: transferred?.verification?.failureReason
+                ?: "Termux completed download, but verified transfer into LoopCast's private media library did not complete."
+            emitLog("MobileDownloader", "ERROR", "Transfer verification failed ($taskId): $reason")
+            return EngineResult.Failure(
+                reason = reason,
+                troubleshooting = "Keep LoopCast active during transfer and verify free device storage."
+            )
+        }
+
+        val resolvedDuration = transferred.verification.detectedDurationSeconds?.takeIf { it > 0L }
+            ?: plan.durationSeconds
+        emitLog(
+            "MobileDownloader",
+            "INFO",
+            "Verified & stored in Personal Media Library: ${transferred.localLibraryFile.name} (${transferred.fileSizeBytes} bytes, sha256=${transferred.sha256Hex.take(12)}...)"
+        )
+        return EngineResult.Success(
+            data = CompletedDownloadResult(
+                taskId = taskId,
+                localFilePath = transferred.localLibraryFile.absolutePath,
+                fileSizeBytes = transferred.fileSizeBytes,
+                formatExt = transferred.extension,
+                resolutionLabel = plan.resolutionLabel,
+                durationSeconds = resolvedDuration,
+                sha256Checksum = transferred.sha256Hex,
+                isVerifiedPlayable = true
+            ),
+            message = "Saved to LoopCast Personal Media Library."
+        )
+    }
+
     override suspend fun updateYtDlp(): EngineResult<String> {
         val res = termuxBridge.runExecutable(
             executablePath = TermuxConstants.PIP_PATH,
@@ -475,6 +584,7 @@ class MobileTermuxEngine(
     }
 
     override suspend fun cancelTask(taskId: String): EngineResult<Unit> {
+        downloadBridgeServer.requestCancel(taskId)
         termuxBridge.runExecutable(
             executablePath = TermuxConstants.PKILL_PATH,
             arguments = listOf("-INT", "ffmpeg"),

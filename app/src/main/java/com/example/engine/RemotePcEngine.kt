@@ -553,6 +553,49 @@ class RemotePcEngine(
         }.getOrElse { EngineResult.Failure("PC Download error: ${it.message}") }
     }
 
+    override suspend fun startAdvancedDownload(
+        taskId: String,
+        plan: com.example.model.ResolvedDownloadPlan,
+        onProgress: (com.example.model.ActiveDownloadProgress) -> Unit
+    ): EngineResult<CompletedDownloadResult> {
+        onProgress(
+            com.example.model.ActiveDownloadProgress(
+                taskId = taskId,
+                title = plan.title,
+                url = plan.url,
+                mode = plan.mode,
+                resolutionLabel = plan.resolutionLabel,
+                stage = "Dispatching to PC Server",
+                progressPercent = 10f
+            )
+        )
+        val res = startDownload(
+            taskId = taskId,
+            url = plan.url,
+            formatId = plan.ytDlpFormatSelector,
+            audioOnly = plan.mode == com.example.model.DownloadMode.AUDIO_ONLY,
+            extractMp3 = plan.extractAudioFormat == com.example.model.AudioOutputFormat.MP3,
+            remuxMp4 = plan.mergeOutputFormat == "mp4",
+            outputDir = ""
+        )
+        return when (res) {
+            is EngineResult.Success -> EngineResult.Success(
+                data = CompletedDownloadResult(
+                    taskId = res.data,
+                    localFilePath = "pc://downloads/${res.data}",
+                    fileSizeBytes = plan.expectedSizeBytes ?: 0L,
+                    formatExt = plan.targetExtension,
+                    resolutionLabel = plan.resolutionLabel,
+                    durationSeconds = plan.durationSeconds,
+                    sha256Checksum = null,
+                    isVerifiedPlayable = false
+                ),
+                message = res.message
+            )
+            is EngineResult.Failure -> res
+        }
+    }
+
     override suspend fun updateYtDlp(): EngineResult<String> {
         val api = apiClient.getApi() ?: return EngineResult.Failure("Not connected to a PC Server.")
         return runCatching {

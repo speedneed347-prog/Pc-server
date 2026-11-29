@@ -35,7 +35,8 @@ object TermuxSecurityPolicy {
         workDir: String,
         userConsentGranted: Boolean,
         isInternalDiagnosticScript: Boolean = false,
-        isInternalMetadataProbe: Boolean = false
+        isInternalMetadataProbe: Boolean = false,
+        isInternalDownloadWorker: Boolean = false
     ): ValidationResult {
         if (!userConsentGranted) {
             return ValidationResult.Rejected(
@@ -51,9 +52,9 @@ object TermuxSecurityPolicy {
             if (executablePath != TermuxConstants.SH_PATH) {
                 return ValidationResult.Rejected("Internal diagnostic probe must use ${TermuxConstants.SH_PATH}.")
             }
-        } else if (isInternalMetadataProbe) {
+        } else if (isInternalMetadataProbe || isInternalDownloadWorker) {
             if (executablePath != TermuxConstants.PYTHON_PATH) {
-                return ValidationResult.Rejected("Internal metadata probe must use ${TermuxConstants.PYTHON_PATH}.")
+                return ValidationResult.Rejected("Internal Termux worker must use ${TermuxConstants.PYTHON_PATH}.")
             }
         } else if (executablePath !in ALLOWED_PUBLIC_EXECUTABLES) {
             return ValidationResult.Rejected(
@@ -98,6 +99,30 @@ object TermuxSecurityPolicy {
                     if (!validStaticProbe) {
                         return ValidationResult.Rejected(
                             "Blocked invalid metadata probe arguments. Only LoopCast's static yt-dlp extractor with a validated URL is permitted."
+                        )
+                    }
+                } else if (isInternalDownloadWorker) {
+                    val allowedModes = setOf("VIDEO_AUDIO", "VIDEO_ONLY", "AUDIO_ONLY")
+                    val allowedMerge = setOf("", "mp4", "mkv", "webm")
+                    val allowedAudioExt = setOf("", "m4a", "mp3", "opus")
+                    val validWorker = arguments.size == 12 &&
+                        arguments[0] == "-c" &&
+                        arguments[1] == com.example.engine.TermuxBridge.STATIC_YTDLP_DOWNLOAD_WORKER_PY &&
+                        arguments[2] == TermuxConstants.YT_DLP_PATH &&
+                        arguments[3].matches(Regex("^[A-Za-z0-9_-]{1,64}$")) &&
+                        arguments[4].matches(Regex("^http://127\\.0\\.0\\.1:\\d{2,5}$")) &&
+                        arguments[5].matches(Regex("^[0-9a-fA-F]{64}$")) &&
+                        InputValidator.isValidDownloadUrl(arguments[6]) &&
+                        arguments[7].isNotBlank() &&
+                        arguments[7].length <= 160 &&
+                        arguments[7].matches(Regex("^[A-Za-z0-9_+\\[\\]=<>./,-]+$")) &&
+                        arguments[8] in allowedModes &&
+                        arguments[9] in allowedMerge &&
+                        arguments[10] in allowedAudioExt &&
+                        arguments[11].length <= 240
+                    if (!validWorker) {
+                        return ValidationResult.Rejected(
+                            "Blocked invalid download worker arguments. Only LoopCast's static yt-dlp worker targeting 127.0.0.1 is permitted."
                         )
                     }
                 } else {

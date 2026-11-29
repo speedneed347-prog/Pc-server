@@ -604,6 +604,103 @@ class TermuxBridge(
         )
     }
 
+    /**
+     * Executes a real yt-dlp download inside Termux and streams progress + verified final media
+     * bytes directly to LoopCast's authenticated loopback TermuxDownloadBridgeServer.
+     */
+    suspend fun executeDownloadWithBridge(
+        taskId: String,
+        plan: com.example.model.ResolvedDownloadPlan,
+        bridgeBaseUrl: String,
+        bearerToken: String,
+        timeoutMs: Long = 3_600_000L
+    ): TermuxCommandOutput {
+        val snap = permissionManager.inspect()
+        if (!snap.permissionDeclaredInApk) {
+            return TermuxCommandOutput(false, -1, "", "", TermuxErrorCode.PERMISSION_NOT_DECLARED_IN_APK, snap.summary, snap.recoveryAction)
+        }
+        if (!snap.termuxInstalled) {
+            return TermuxCommandOutput(false, -1, "", "", TermuxErrorCode.TERMUX_NOT_INSTALLED, snap.summary, snap.recoveryAction)
+        }
+        if (!snap.isTermuxCompatible) {
+            return TermuxCommandOutput(false, -1, "", "", TermuxErrorCode.TERMUX_INCOMPATIBLE, snap.summary, snap.recoveryAction)
+        }
+        if (!snap.permissionGranted) {
+            return TermuxCommandOutput(false, -1, "", "", TermuxErrorCode.RUN_COMMAND_PERMISSION_MISSING, snap.summary, snap.recoveryAction)
+        }
+        val consent = consentProvider()
+        if (!consent) {
+            return TermuxCommandOutput(
+                executed = false,
+                exitCode = -1,
+                stdout = "",
+                stderr = "",
+                errorCode = TermuxErrorCode.USER_CONSENT_REQUIRED,
+                errorMessage = "Explicit user consent is required before LoopCast can execute downloads in Termux.",
+                recoveryAction = "Enable 'Authorize Termux Command Execution' in Mobile Processing Engine Setup."
+            )
+        }
+
+        // Verify required binaries exist (yt-dlp + python, and ffmpeg if merge/convert is required)
+        val requiredBins = buildList {
+            add(TermuxConstants.YT_DLP_PATH)
+            add(TermuxConstants.PYTHON_PATH)
+            if (plan.requiresFfmpeg) add(TermuxConstants.FFMPEG_PATH)
+        }
+        for (bin in requiredBins) {
+            if (verifiedBinaries[bin] != true) {
+                val check = checkExecutablePathExists(bin, consent)
+                if (!check.first) return check.second
+                verifiedBinaries[bin] = true
+            }
+        }
+
+        val safeTaskId = taskId.replace(Regex("[^A-Za-z0-9_-]"), "_").take(64).ifBlank { "dl_job" }
+        val safeTitle = plan.title.replace("\u0000", "").replace("\n", " ").replace("\r", " ").trim().take(220)
+        val workerArgs = listOf(
+            "-c",
+            STATIC_YTDLP_DOWNLOAD_WORKER_PY,
+            TermuxConstants.YT_DLP_PATH,
+            safeTaskId,
+            bridgeBaseUrl,
+            bearerToken,
+            plan.url,
+            plan.ytDlpFormatSelector,
+            plan.mode.name,
+            plan.mergeOutputFormat.orEmpty().lowercase(),
+            plan.extractAudioFormat?.extension.orEmpty().lowercase(),
+            safeTitle
+        )
+
+        val policy = TermuxSecurityPolicy.validateApprovedCommand(
+            executablePath = TermuxConstants.PYTHON_PATH,
+            arguments = workerArgs,
+            workDir = TermuxConstants.LOOPCAST_DOWNLOADS_DIR,
+            userConsentGranted = consent,
+            isInternalDownloadWorker = true
+        )
+        if (policy is TermuxSecurityPolicy.ValidationResult.Rejected) {
+            return TermuxCommandOutput(
+                executed = false,
+                exitCode = -1,
+                stdout = "",
+                stderr = "",
+                errorCode = TermuxErrorCode.COMMAND_EXECUTION_FAILED,
+                errorMessage = policy.reason
+            )
+        }
+
+        return transport.execute(
+            executablePath = TermuxConstants.PYTHON_PATH,
+            arguments = workerArgs,
+            workDir = TermuxConstants.LOOPCAST_DOWNLOADS_DIR,
+            background = true,
+            label = "LoopCast Download",
+            description = "Download media via Termux yt-dlp and transfer to LoopCast Personal Media Library",
+            timeoutMs = timeoutMs
+        )
+    }
+
     private suspend fun checkExecutablePathExists(
         executablePath: String,
         consentGranted: Boolean
@@ -1507,6 +1604,265 @@ class TermuxBridge(
                     payload["formats"] = payload["formats"][-80:]
                     encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
                 sys.stdout.write(encoded)
+
+            main()
+        """.trimIndent()
+
+        /**
+         * Strictly static, allowlisted Termux Python worker that executes yt-dlp with `shell=False`,
+         * streams live progress and cancel polling to LoopCast's authenticated 127.0.0.1 bridge,
+         * hashes the final file with SHA-256, transfers it into LoopCast's Personal Media Library
+         * via HTTP PUT, and removes the Termux staging copy only after LoopCast returns 200 OK.
+         */
+        val STATIC_YTDLP_DOWNLOAD_WORKER_PY: String = """
+            import hashlib, http.client, json, os, shutil, subprocess, sys, time, urllib.parse
+
+            def _parse_num(raw):
+                if raw is None:
+                    return 0.0
+                s = str(raw).strip()
+                if not s or s.lower() in ("na", "none", "unknown"):
+                    return 0.0
+                try:
+                    return float(s)
+                except Exception:
+                    return 0.0
+
+            def _post_progress(host, port, task_id, token, payload):
+                conn = None
+                try:
+                    body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+                    conn = http.client.HTTPConnection(host, port, timeout=5)
+                    conn.request(
+                        "POST",
+                        f"/progress/{task_id}",
+                        body=body,
+                        headers={
+                            "Authorization": f"Bearer {token}",
+                            "Content-Type": "application/json",
+                            "Content-Length": str(len(body)),
+                        },
+                    )
+                    resp = conn.getresponse()
+                    raw = resp.read().decode("utf-8", errors="replace")
+                    if resp.status == 200 and raw:
+                        obj = json.loads(raw)
+                        return bool(obj.get("cancel", False))
+                except Exception:
+                    pass
+                finally:
+                    if conn:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+                return False
+
+            def _sha256_file(path):
+                h = hashlib.sha256()
+                with open(path, "rb") as f:
+                    while True:
+                        chunk = f.read(65536)
+                        if not chunk:
+                            break
+                        h.update(chunk)
+                return h.hexdigest()
+
+            def _upload_file(host, port, task_id, token, filepath, title):
+                size = os.path.getsize(filepath)
+                sha = _sha256_file(filepath)
+                ext = os.path.splitext(filepath)[1].lstrip(".").lower() or "mp4"
+                safe_title = urllib.parse.quote(title or os.path.splitext(os.path.basename(filepath))[0], safe="")
+                conn = http.client.HTTPConnection(host, port, timeout=300)
+                try:
+                    conn.putrequest("PUT", f"/upload/{task_id}")
+                    conn.putheader("Authorization", f"Bearer {token}")
+                    conn.putheader("Content-Type", "application/octet-stream")
+                    conn.putheader("Content-Length", str(size))
+                    conn.putheader("X-File-Ext", ext)
+                    conn.putheader("X-File-Title", safe_title)
+                    conn.putheader("X-File-Sha256", sha)
+                    conn.endheaders()
+                    with open(filepath, "rb") as f:
+                        while True:
+                            buf = f.read(65536)
+                            if not buf:
+                                break
+                            conn.send(buf)
+                    resp = conn.getresponse()
+                    body = resp.read().decode("utf-8", errors="replace")
+                    return resp.status, body
+                finally:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+
+            def main():
+                if len(sys.argv) < 11:
+                    sys.stderr.write("Missing download worker arguments.\n")
+                    sys.exit(2)
+                ytdlp = sys.argv[1]
+                task_id = sys.argv[2]
+                bridge_url = sys.argv[3]
+                token = sys.argv[4]
+                url = sys.argv[5]
+                fmt_selector = sys.argv[6]
+                mode = sys.argv[7]
+                merge_fmt = sys.argv[8].strip().lower()
+                audio_ext = sys.argv[9].strip().lower()
+                title = sys.argv[10]
+
+                parsed = urllib.parse.urlparse(bridge_url)
+                host = parsed.hostname or "127.0.0.1"
+                port = parsed.port or 80
+                if host != "127.0.0.1":
+                    sys.stderr.write("Bridge host must be 127.0.0.1.\n")
+                    sys.exit(3)
+
+                work_root = os.path.expanduser("~/loopcast/downloads")
+                job_dir = os.path.join(work_root, f".lc_job_{task_id}")
+                os.makedirs(job_dir, exist_ok=True)
+                out_tpl = os.path.join(job_dir, "media.%(ext)s")
+
+                cmd = [
+                    ytdlp,
+                    "--newline",
+                    "--no-playlist",
+                    "--continue",
+                    "--no-mtime",
+                    "--progress-template",
+                    "download:LC_PROG|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s",
+                    "--print",
+                    "after_move:LC_FINAL:%(filepath)s",
+                    "-o", out_tpl,
+                    "-f", fmt_selector,
+                ]
+                if mode == "VIDEO_AUDIO" and merge_fmt:
+                    cmd.extend(["--merge-output-format", merge_fmt])
+                elif mode == "AUDIO_ONLY" and audio_ext:
+                    cmd.extend(["-x", "--audio-format", audio_ext, "--audio-quality", "0"])
+                cmd.extend(["--", url])
+
+                _post_progress(host, port, task_id, token, {
+                    "stage": "Starting yt-dlp",
+                    "percent": 0.0,
+                    "downloaded_bytes": 0,
+                    "total_bytes": 0,
+                    "speed_bps": 0,
+                    "eta_sec": -1,
+                })
+
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    bufsize=1,
+                )
+
+                final_path = None
+                last_lines = []
+                last_post = 0.0
+                cancelled = False
+                try:
+                    for raw_line in proc.stdout:
+                        line = raw_line.strip()
+                        if not line:
+                            continue
+                        if line.startswith("LC_FINAL:"):
+                            final_path = line[len("LC_FINAL:"):].strip()
+                            continue
+                        if line.startswith("LC_PROG|"):
+                            parts = line.split("|")
+                            dl = int(_parse_num(parts[1] if len(parts) > 1 else 0))
+                            tot = int(_parse_num(parts[2] if len(parts) > 2 else 0))
+                            est = int(_parse_num(parts[3] if len(parts) > 3 else 0))
+                            total = tot if tot > 0 else est
+                            spd = int(_parse_num(parts[4] if len(parts) > 4 else 0))
+                            eta = int(_parse_num(parts[5] if len(parts) > 5 else -1))
+                            pct = (dl * 100.0 / total) if total > 0 else 0.0
+                            now = time.monotonic()
+                            if now - last_post >= 0.35 or pct >= 99.9:
+                                last_post = now
+                                if _post_progress(host, port, task_id, token, {
+                                    "stage": "Downloading",
+                                    "percent": min(99.0, max(0.0, pct)),
+                                    "downloaded_bytes": dl,
+                                    "total_bytes": total,
+                                    "speed_bps": spd,
+                                    "eta_sec": eta,
+                                }):
+                                    cancelled = True
+                                    proc.terminate()
+                                    break
+                            continue
+                        if "[Merger]" in line or "Merging formats" in line:
+                            _post_progress(host, port, task_id, token, {
+                                "stage": "Merging Video + Audio (FFmpeg)",
+                                "percent": 99.0,
+                                "downloaded_bytes": 0,
+                                "total_bytes": 0,
+                                "speed_bps": 0,
+                                "eta_sec": 0,
+                            })
+                        elif "[ExtractAudio]" in line:
+                            _post_progress(host, port, task_id, token, {
+                                "stage": "Converting Audio (FFmpeg)",
+                                "percent": 99.0,
+                                "downloaded_bytes": 0,
+                                "total_bytes": 0,
+                                "speed_bps": 0,
+                                "eta_sec": 0,
+                            })
+                        last_lines.append(line)
+                        if len(last_lines) > 20:
+                            last_lines.pop(0)
+                    rc = proc.wait()
+                finally:
+                    if cancelled:
+                        shutil.rmtree(job_dir, ignore_errors=True)
+                        sys.stderr.write("CANCELLED_BY_USER\n")
+                        sys.exit(130)
+
+                if rc != 0:
+                    shutil.rmtree(job_dir, ignore_errors=True)
+                    err = last_lines[-1] if last_lines else f"yt-dlp exited with code {rc}"
+                    sys.stderr.write(err[:400] + "\n")
+                    sys.exit(rc)
+
+                if not final_path or not os.path.isfile(final_path):
+                    candidates = [
+                        os.path.join(job_dir, name)
+                        for name in os.listdir(job_dir)
+                        if os.path.isfile(os.path.join(job_dir, name)) and not name.endswith((".part", ".ytdl", ".temp"))
+                    ]
+                    candidates.sort(key=lambda p: os.path.getsize(p), reverse=True)
+                    final_path = candidates[0] if candidates else None
+
+                if not final_path or not os.path.isfile(final_path):
+                    shutil.rmtree(job_dir, ignore_errors=True)
+                    sys.stderr.write("Download finished but no output media file was found.\n")
+                    sys.exit(4)
+
+                _post_progress(host, port, task_id, token, {
+                    "stage": "Transferring to LoopCast Library",
+                    "percent": 99.5,
+                    "downloaded_bytes": os.path.getsize(final_path),
+                    "total_bytes": os.path.getsize(final_path),
+                    "speed_bps": 0,
+                    "eta_sec": 0,
+                })
+
+                status, resp_body = _upload_file(host, port, task_id, token, final_path, title)
+                shutil.rmtree(job_dir, ignore_errors=True)
+                if status != 200:
+                    sys.stderr.write(f"Bridge transfer failed (HTTP {status}): {resp_body[:300]}\n")
+                    sys.exit(5)
+
+                sys.stdout.write(json.dumps({"ok": True, "transferred": True}))
 
             main()
         """.trimIndent()

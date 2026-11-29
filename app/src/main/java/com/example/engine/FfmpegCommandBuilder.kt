@@ -327,6 +327,52 @@ object FfmpegCommandBuilder {
         return args
     }
 
+    /**
+     * Builds injection-safe yt-dlp arguments for the 3-mode Advanced Downloader:
+     * - VIDEO_AUDIO: uses exact format selector + `--merge-output-format` ONLY when separate streams require merging.
+     * - VIDEO_ONLY: downloads selected video stream only, never merges or extracts audio.
+     * - AUDIO_ONLY: extracts/converts via real FFmpeg (`-x --audio-format`) ONLY when format conversion is needed.
+     */
+    fun buildAdvancedYtDlpDownloadArgs(
+        plan: com.example.model.ResolvedDownloadPlan,
+        outputTemplate: String
+    ): List<String> {
+        require(InputValidator.isValidDownloadUrl(plan.url)) { "Invalid download URL" }
+        require(plan.ytDlpFormatSelector.isNotBlank()) { "Format selector must not be blank" }
+
+        val args = mutableListOf(
+            "yt-dlp",
+            "--newline",
+            "--no-playlist",
+            "--continue",
+            "--no-mtime",
+            "-o", outputTemplate,
+            "-f", plan.ytDlpFormatSelector
+        )
+
+        when (plan.mode) {
+            com.example.model.DownloadMode.VIDEO_AUDIO -> {
+                val mergeFmt = plan.mergeOutputFormat?.trim()?.lowercase()
+                if (!mergeFmt.isNullOrBlank() && InputValidator.isAllowedFormat(mergeFmt)) {
+                    args += listOf("--merge-output-format", mergeFmt)
+                }
+            }
+            com.example.model.DownloadMode.VIDEO_ONLY -> {
+                // Intentionally no audio merge or extraction flags; preserves native video container & quality.
+            }
+            com.example.model.DownloadMode.AUDIO_ONLY -> {
+                val targetAudio = plan.extractAudioFormat
+                if (targetAudio != null) {
+                    args += listOf("-x", "--audio-format", targetAudio.extension, "--audio-quality", "0")
+                }
+            }
+        }
+
+        args += "--"
+        args += plan.url
+        return args
+    }
+
     fun buildConcatManifest(mediaPaths: List<String>): String = buildString {
         appendLine("ffconcat version 1.0")
         mediaPaths.forEach { path ->

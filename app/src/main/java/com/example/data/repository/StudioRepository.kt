@@ -43,6 +43,7 @@ class StudioRepository(
     val pairedPcs: Flow<List<PairedPcEntity>> = database.pairedPcDao().observePairedPcs()
     val schedules: Flow<List<ScheduleEntity>> = database.scheduleDao().observeSchedules()
     val downloadHistory: Flow<List<DownloadHistoryEntity>> = database.historyDao().observeDownloads()
+    val personalMediaLibrary: Flow<List<DownloadHistoryEntity>> = database.historyDao().observePersonalLibrary()
     val conversionPresets: Flow<List<ConversionPresetEntity>> = database.historyDao().observePresets()
     val recordingHistory: Flow<List<RecordingHistoryEntity>> = database.historyDao().observeRecordings()
     val recentLogs: Flow<List<LogEntryEntity>> = database.historyDao().observeRecentLogs()
@@ -337,6 +338,39 @@ class StudioRepository(
     suspend fun deleteSchedule(id: Long) = database.scheduleDao().deleteById(id)
 
     suspend fun saveDownloadHistory(entry: DownloadHistoryEntity) = database.historyDao().upsertDownload(entry)
+
+    suspend fun getAllDownloadsSnapshot(): List<DownloadHistoryEntity> = database.historyDao().getAllDownloadsSnapshot()
+
+    suspend fun getDownloadById(downloadId: String): DownloadHistoryEntity? = database.historyDao().getDownloadById(downloadId)
+
+    suspend fun findCompletedDuplicate(
+        videoId: String,
+        url: String,
+        downloadMode: String,
+        resolution: String,
+        formatExt: String
+    ): DownloadHistoryEntity? = database.historyDao().findCompletedDuplicate(
+        videoId = videoId,
+        url = url,
+        downloadMode = downloadMode,
+        resolution = resolution,
+        formatExt = formatExt
+    )
+
+    suspend fun updateDownloadPlaybackPosition(downloadId: String, positionMs: Long) =
+        database.historyDao().updatePlaybackPosition(downloadId, positionMs.coerceAtLeast(0L))
+
+    suspend fun renameDownloadEntry(downloadId: String, newTitle: String, newOutputPath: String) =
+        database.historyDao().renameDownload(downloadId, newTitle, newOutputPath)
+
+    suspend fun updateDownloadVerification(
+        downloadId: String,
+        status: String,
+        errorMessage: String?,
+        verified: Boolean
+    ) = database.historyDao().updateDownloadVerification(downloadId, status, errorMessage, verified)
+
+    suspend fun deleteDownloadHistory(downloadId: String) = database.historyDao().deleteDownloadById(downloadId)
 
     suspend fun saveConversionPreset(preset: ConversionPresetEntity) = database.historyDao().upsertPreset(preset)
 

@@ -1,8 +1,10 @@
 package com.example.engine
 
+import com.example.model.ActiveDownloadProgress
 import com.example.model.AudioMixerState
 import com.example.model.MediaProbeInfo
 import com.example.model.OperatingMode
+import com.example.model.ResolvedDownloadPlan
 import com.example.model.StreamRequest
 import com.example.model.StreamTelemetry
 import com.example.model.StudioEngineLog
@@ -14,6 +16,17 @@ sealed class EngineResult<out T> {
     data class Success<T>(val data: T, val message: String = "") : EngineResult<T>()
     data class Failure(val reason: String, val troubleshooting: String = "") : EngineResult<Nothing>()
 }
+
+data class CompletedDownloadResult(
+    val taskId: String,
+    val localFilePath: String,
+    val fileSizeBytes: Long,
+    val formatExt: String,
+    val resolutionLabel: String,
+    val durationSeconds: Long,
+    val sha256Checksum: String?,
+    val isVerifiedPlayable: Boolean
+)
 
 /**
  * Shared command & telemetry contract implemented by BOTH the Mobile Termux Processing Engine
@@ -52,6 +65,12 @@ interface ProcessingEngine {
         remuxMp4: Boolean,
         outputDir: String
     ): EngineResult<String>
+
+    suspend fun startAdvancedDownload(
+        taskId: String,
+        plan: ResolvedDownloadPlan,
+        onProgress: (ActiveDownloadProgress) -> Unit = {}
+    ): EngineResult<CompletedDownloadResult>
 
     suspend fun updateYtDlp(): EngineResult<String>
 

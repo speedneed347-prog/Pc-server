@@ -32,6 +32,7 @@ import androidx.compose.material.icons.filled.LiveTv
 import androidx.compose.material.icons.filled.PlaylistPlay
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Transform
+import androidx.compose.material.icons.filled.VideoLibrary
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
@@ -74,6 +75,7 @@ enum class StudioDestination(
     LIVE_STREAMING("live_streaming", "Live Stream", Icons.Default.LiveTv, true),
     PLAYLIST("playlist", "Playlists", Icons.Default.PlaylistPlay, true),
     DOWNLOADER("downloader", "Downloader", Icons.Default.Download, true),
+    MEDIA_LIBRARY("media_library", "Media Library", Icons.Default.VideoLibrary, false),
     AUDIO_MIXER("audio_mixer", "Audio Mixer", Icons.Default.GraphicEq, false),
     CONVERTER("converter", "Converter", Icons.Default.Transform, false),
     RECORDING("recording", "Recording", Icons.Default.FiberManualRecord, false),
@@ -379,4 +381,26 @@ fun formatBytes(bytes: Long): String {
 fun formatTimestamp(epochMs: Long): String {
     val fmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
     return fmt.format(Date(epochMs))
+}
+
+fun formatDateTime(epochMs: Long): String {
+    val fmt = SimpleDateFormat("MMM d, yyyy • HH:mm", Locale.getDefault())
+    return fmt.format(Date(epochMs))
+}
+
+fun formatTransferSpeed(bytesPerSec: Long): String {
+    if (bytesPerSec <= 0L) return "—"
+    return "${formatBytes(bytesPerSec)}/s"
+}
+
+fun formatEtaSeconds(seconds: Long): String {
+    if (seconds < 0L) return "—"
+    val h = seconds / 3600
+    val m = (seconds % 3600) / 60
+    val s = seconds % 60
+    return when {
+        h > 0 -> "${h}h ${m}m"
+        m > 0 -> "${m}m ${s}s"
+        else -> "${s}s"
+    }
 }

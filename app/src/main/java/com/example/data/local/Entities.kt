@@ -135,7 +135,17 @@ data class DownloadHistoryEntity(
     val status: String,
     val fileSizeBytes: Long = 0L,
     val errorMessage: String? = null,
-    val createdAt: Long = System.currentTimeMillis()
+    val createdAt: Long = System.currentTimeMillis(),
+    val videoId: String = "",
+    val channelName: String = "",
+    val thumbnailUrl: String? = null,
+    val downloadMode: String = if (audioOnly) "AUDIO_ONLY" else "VIDEO_AUDIO",
+    val resolution: String = "",
+    val formatExt: String = if (audioOnly) "m4a" else "mp4",
+    val durationSeconds: Long = 0L,
+    val lastPlaybackPositionMs: Long = 0L,
+    val sha256Checksum: String? = null,
+    val isVerifiedPlayable: Boolean = false
 )
 
 @Entity(tableName = "conversion_presets")

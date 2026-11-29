@@ -61,6 +61,7 @@ import com.example.model.EncoderPreference
 import com.example.model.MicSource
 import com.example.model.OperatingMode
 import com.example.model.StreamPlatform
+import com.example.ui.components.DownloadedMediaCard
 import com.example.ui.components.ModeSwitcherBar
 import com.example.ui.components.StatusLedBadge
 import com.example.ui.components.StudioPanelCard
@@ -203,10 +204,25 @@ fun HistoryScreen(viewModel: StudioViewModel) {
 
                 else -> {
                     StudioPanelCard {
-                        StudioSectionHeader(title = "Downloads (${downloads.size})")
-                        if (downloads.isEmpty()) Text("No downloads recorded.", style = MaterialTheme.typography.bodySmall)
-                        downloads.forEach { d ->
-                            Text("• ${d.title} [${d.status}] (${d.engineDevice})", style = MaterialTheme.typography.labelSmall)
+                        StudioSectionHeader(
+                            title = "Downloads (${downloads.size})",
+                            subtitle = "Tap any completed item to open in LoopCast Player"
+                        )
+                        if (downloads.isEmpty()) {
+                            Text("No downloads recorded.", style = MaterialTheme.typography.bodySmall)
+                        } else {
+                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                downloads.forEach { d ->
+                                    DownloadedMediaCard(
+                                        entry = d,
+                                        onPlay = { viewModel.openInAppPlayer(it) },
+                                        onExportToSaf = { id, uri -> viewModel.exportDownloadedMediaToSaf(id, uri) },
+                                        onExportToGallery = { id -> viewModel.exportDownloadedMediaToGallery(id) },
+                                        onRename = { id, newTitle -> viewModel.renameDownloadedMedia(id, newTitle) },
+                                        onDelete = { id -> viewModel.deleteDownloadedMedia(id) }
+                                    )
+                                }
+                            }
                         }
                     }
                     StudioPanelCard {
